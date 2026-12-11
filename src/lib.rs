@@ -95,6 +95,9 @@ pub struct MetricState {
     /// Used to determine the `url.scheme` attribute when no forwarded headers are present.
     is_tls: bool,
 
+    /// Source of the `server.address` label value.
+    server_address: ServerAddressSource,
+
     /// Pre-built `(http.request.method, url.scheme)` label pairs for `http.server.active_requests`,
     /// indexed by `[MethodLabel as usize][SchemeLabel as usize]`.
     active_attrs: [[[KeyValue; 2]; 2]; 10],
@@ -287,45 +290,6 @@ impl RouteCache {
     }
 }
 
-const HOST_CACHE_SLOTS: usize = 4;
-const MAX_CACHED_HOST_LEN: usize = 253;
-
-struct HostCache {
-    slots: [Option<Arc<str>>; HOST_CACHE_SLOTS],
-}
-
-impl HostCache {
-    const fn new() -> Self {
-        Self {
-            slots: [const { None }; HOST_CACHE_SLOTS],
-        }
-    }
-
-    #[inline]
-    fn intern(&mut self, s: &str) -> Arc<str> {
-        if let Some(first) = &self.slots[0] {
-            if first.as_ref() == s {
-                return Arc::clone(first);
-            }
-        }
-        for i in 1..HOST_CACHE_SLOTS {
-            if let Some(slot) = &self.slots[i] {
-                if slot.as_ref() == s {
-                    let arc = Arc::clone(slot);
-                    self.slots.swap(0, i);
-                    return arc;
-                }
-            }
-        }
-        let arc: Arc<str> = Arc::from(s);
-        for i in (1..HOST_CACHE_SLOTS).rev() {
-            self.slots[i] = self.slots[i - 1].take();
-        }
-        self.slots[0] = Some(Arc::clone(&arc));
-        arc
-    }
-}
-
 #[inline]
 fn hash_str(s: &str) -> usize {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -338,7 +302,6 @@ fn hash_str(s: &str) -> usize {
 
 thread_local! {
     static ROUTE_CACHE: RefCell<RouteCache> = const { RefCell::new(RouteCache::new()) };
-    static HOST_CACHE: RefCell<HostCache> = const { RefCell::new(HostCache::new()) };
 }
 
 #[inline]
@@ -353,16 +316,69 @@ fn intern_route(matched_path: Option<&str>) -> Option<Arc<str>> {
     Some(ROUTE_CACHE.with(|cache| cache.borrow_mut().intern(s)))
 }
 
+/// Callback that maps a request's host identifier to the `server.address` label value.
+///
+/// See [`HttpMetricsLayerBuilder::with_server_address_fn`].
+type ServerAddressFn = Arc<dyn Fn(&str) -> Option<Arc<str>> + Send + Sync>;
+
+/// Where the `server.address` label value comes from.
+#[derive(Clone, Default)]
+enum ServerAddressSource {
+    /// Always `"unknown"`: the client-controlled `Host` header is not trusted by default.
+    #[default]
+    Unknown,
+    /// A configured server name, the semconv "primary server name of the matched virtual host".
+    Fixed(Arc<str>),
+    /// The request's host identifier passed through a user allow-list / normalizer.
+    Mapped(ServerAddressFn),
+}
+
+impl ServerAddressSource {
+    #[inline]
+    fn resolve<B>(&self, req: &Request<B>) -> Option<Arc<str>> {
+        match self {
+            Self::Unknown => None,
+            Self::Fixed(name) => Some(Arc::clone(name)),
+            Self::Mapped(f) => request_host(req).and_then(|host| f(host)),
+        }
+    }
+}
+
+/// Returns the host identifier of the request without port, following the semconv order for
+/// `server.address`: the request target authority (absolute-form, or the HTTP/2 `:authority`
+/// pseudo-header, which hyper places in the URI), then the `Host` header.
+///
+/// IPv6 literals are returned without brackets (`[::1]:8080` -> `::1`).
 #[inline]
-fn intern_host(headers: &http::HeaderMap) -> Option<Arc<str>> {
-    let s = headers.get(http::header::HOST)?.to_str().ok()?;
-    if s == "unknown" {
-        return None;
+fn request_host<B>(req: &Request<B>) -> Option<&str> {
+    let host = match req.uri().host() {
+        Some(host) => host,
+        None => strip_port(req.headers().get(http::header::HOST)?.to_str().ok()?),
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
     }
-    if s.len() > MAX_CACHED_HOST_LEN {
-        return Some(Arc::from(s));
+}
+
+/// Strips an optional `:port` suffix from a `Host` header value, keeping IPv6 brackets.
+#[inline]
+fn strip_port(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        return match authority.find(']') {
+            Some(end) => &authority[..=end],
+            None => authority,
+        };
     }
-    Some(HOST_CACHE.with(|cache| cache.borrow_mut().intern(s)))
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
 }
 
 #[inline]
@@ -449,6 +465,7 @@ impl Default for PathSkipper {
 pub struct HttpMetricsLayerBuilder {
     skipper: PathSkipper,
     is_tls: bool,
+    server_address: ServerAddressSource,
     duration_buckets: Option<Vec<f64>>,
     size_buckets: Option<Vec<f64>>,
     provider: Option<Arc<dyn opentelemetry::metrics::MeterProvider + Send + Sync>>,
@@ -481,6 +498,47 @@ impl HttpMetricsLayerBuilder {
     /// When `true`, `url.scheme` is always `"https"`, skipping forwarded header detection.
     pub fn with_tls(mut self, is_tls: bool) -> Self {
         self.is_tls = is_tls;
+        self
+    }
+
+    /// Report `name` as `server.address` for every request.
+    ///
+    /// This is the OTel semconv "primary server name of the matched virtual host" and the
+    /// recommended setting for a service that serves a single host name.
+    ///
+    /// By default `server.address` is `"unknown"`: the `Host` header is chosen by the client,
+    /// so recording it verbatim would let any client create an unbounded number of time series.
+    pub fn with_server_address(mut self, name: impl Into<String>) -> Self {
+        self.server_address = ServerAddressSource::Fixed(Arc::from(name.into()));
+        self
+    }
+
+    /// Derive `server.address` from the request's host identifier through `f`.
+    ///
+    /// `f` receives the host without port, taken from the request target authority
+    /// (absolute-form, or the HTTP/2 `:authority`) or else the `Host` header; IPv6 literals
+    /// come without brackets. Return the label value to record, or `None` to record `"unknown"`.
+    ///
+    /// The host is client-controlled, so `f` should map it onto a bounded set of values,
+    /// for example an allow-list. Returning a clone of a pre-built [`Arc<str>`] avoids a
+    /// per-request allocation:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use axum_otel_metrics::HttpMetricsLayerBuilder;
+    ///
+    /// let allowed: Vec<Arc<str>> = vec![Arc::from("api.example.com"), Arc::from("www.example.com")];
+    /// let metrics = HttpMetricsLayerBuilder::new()
+    ///     .with_server_address_fn(move |host| {
+    ///         allowed.iter().find(|a| a.eq_ignore_ascii_case(host)).cloned()
+    ///     })
+    ///     .build();
+    /// ```
+    pub fn with_server_address_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> Option<Arc<str>> + Send + Sync + 'static,
+    {
+        self.server_address = ServerAddressSource::Mapped(Arc::new(f));
         self
     }
 
@@ -546,6 +604,7 @@ impl HttpMetricsLayerBuilder {
             },
             skipper: self.skipper,
             is_tls: self.is_tls,
+            server_address: self.server_address,
             active_attrs: build_active_attrs(),
         };
 
@@ -787,7 +846,7 @@ where
         let scheme = detect_scheme(self.state.is_tls, req.headers());
         let method = MethodLabel::from_http(req.method());
         let path = intern_route(matched_path);
-        let host = intern_host(req.headers());
+        let host = self.state.server_address.resolve(&req);
         let req_body_size = compute_request_body_size(&req);
         let start = Instant::now();
 
@@ -2009,48 +2068,116 @@ mod tests {
     }
 
     #[test]
-    fn test_unit_host_cache_mru_eviction_and_dos_bounds() {
-        use crate::{intern_host, HostCache, MAX_CACHED_HOST_LEN};
-        use axum::http::{header, HeaderMap, HeaderValue};
+    fn test_unit_request_host_normalization() {
+        use crate::request_host;
+        use axum::http::{header, HeaderValue, Request};
 
-        assert!(intern_host(&HeaderMap::new()).is_none());
+        let with_host = |uri: &str, host: Option<&'static [u8]>| {
+            let mut req = Request::builder().uri(uri).body(()).unwrap();
+            if let Some(h) = host {
+                req.headers_mut().insert(header::HOST, HeaderValue::from_bytes(h).unwrap());
+            }
+            req
+        };
 
-        let mut h_unknown = HeaderMap::new();
-        h_unknown.insert(header::HOST, HeaderValue::from_static("unknown"));
-        assert!(intern_host(&h_unknown).is_none());
+        // Host header: port stripped, IPv6 brackets removed.
+        assert_eq!(request_host(&with_host("/", Some(b"api.example.com"))), Some("api.example.com"));
+        assert_eq!(request_host(&with_host("/", Some(b"api.example.com:8080"))), Some("api.example.com"));
+        assert_eq!(request_host(&with_host("/", Some(b"10.1.2.80:443"))), Some("10.1.2.80"));
+        assert_eq!(request_host(&with_host("/", Some(b"[::1]:8080"))), Some("::1"));
+        assert_eq!(request_host(&with_host("/", Some(b"[::1]"))), Some("::1"));
+        // A non-numeric suffix is not a port.
+        assert_eq!(request_host(&with_host("/", Some(b"weird:host"))), Some("weird:host"));
 
-        let mut h_invalid = HeaderMap::new();
-        h_invalid.insert(header::HOST, HeaderValue::from_bytes(&[0xFF]).unwrap());
-        assert!(intern_host(&h_invalid).is_none());
+        // Missing, empty, or non-UTF-8 Host yields None.
+        assert_eq!(request_host(&with_host("/", None)), None);
+        assert_eq!(request_host(&with_host("/", Some(b""))), None);
+        assert_eq!(request_host(&with_host("/", Some(b":8080"))), None);
+        assert_eq!(request_host(&with_host("/", Some(&[0xFF]))), None);
 
-        let mut cache = HostCache::new();
-        let h1 = cache.intern("a.example.com");
-        assert!(Arc::ptr_eq(&h1, &cache.intern("a.example.com")));
-        let h2 = cache.intern("b.example.com");
-        let h3 = cache.intern("c.example.com");
-        let h4 = cache.intern("d.example.com");
+        // Absolute-form / HTTP/2 :authority in the URI wins over the Host header.
+        assert_eq!(
+            request_host(&with_host("https://h2.example.com:8443/x", Some(b"other.example.com"))),
+            Some("h2.example.com")
+        );
+        assert_eq!(request_host(&with_host("http://[2001:db8::1]:80/x", None)), Some("2001:db8::1"));
+    }
 
-        // Promote h1 from slot 3 to slot 0 (swapping with h4 -> slots: [h1, h3, h2, h4]).
-        assert!(Arc::ptr_eq(&h1, &cache.intern("a.example.com")));
-        // Inserting h5 shifts right, evicting slot 3 (h4) while retaining h1, h3, h2, h5.
-        let h5 = cache.intern("e.example.com");
-        assert!(Arc::ptr_eq(&h1, &cache.intern("a.example.com")));
-        assert!(Arc::ptr_eq(&h2, &cache.intern("b.example.com")));
-        assert!(Arc::ptr_eq(&h3, &cache.intern("c.example.com")));
-        assert!(Arc::ptr_eq(&h5, &cache.intern("e.example.com")));
-        assert!(!Arc::ptr_eq(&h4, &cache.intern("d.example.com")));
+    #[test]
+    fn test_unit_server_address_source_modes() {
+        use crate::ServerAddressSource;
+        use axum::http::{header, HeaderValue, Request};
 
-        // Oversized Host (> MAX_CACHED_HOST_LEN) bypasses TLS cache without evicting valid hosts.
-        let mut h_normal = HeaderMap::new();
-        h_normal.insert(header::HOST, HeaderValue::from_static("stable.example.com"));
-        let cached = intern_host(&h_normal).unwrap();
+        let mut req = Request::builder().uri("/").body(()).unwrap();
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("Api.Example.com:8080"));
 
-        let long_host = format!("{}.example.com", "x".repeat(MAX_CACHED_HOST_LEN));
-        let mut h_long = HeaderMap::new();
-        h_long.insert(header::HOST, HeaderValue::from_str(&long_host).unwrap());
-        let long_arc = intern_host(&h_long).unwrap();
-        assert_eq!(long_arc.as_ref(), long_host.as_str());
-        assert!(Arc::ptr_eq(&cached, &intern_host(&h_normal).unwrap()));
+        // Default never trusts the client-controlled Host header.
+        assert!(ServerAddressSource::default().resolve(&req).is_none());
+
+        let fixed = ServerAddressSource::Fixed(Arc::from("svc.internal"));
+        assert_eq!(fixed.resolve(&req).as_deref(), Some("svc.internal"));
+
+        let allowed: Arc<str> = Arc::from("api.example.com");
+        let allowed_fn = Arc::clone(&allowed);
+        let mapped = ServerAddressSource::Mapped(Arc::new(move |h: &str| {
+            h.eq_ignore_ascii_case(&allowed_fn).then(|| Arc::clone(&allowed_fn))
+        }));
+        let resolved = mapped.resolve(&req).unwrap();
+        assert!(Arc::ptr_eq(&resolved, &allowed), "allow-list hit must reuse the pre-built Arc");
+
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("attacker-random-1234.example"));
+        assert!(mapped.resolve(&req).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_server_address_label_from_builder() {
+        use axum::http::{header, HeaderValue};
+        use opentelemetry::Value;
+
+        async fn server_addresses(builder: HttpMetricsLayerBuilder, host: &'static str) -> Vec<Value> {
+            let (exporter, provider) = create_in_memory_provider();
+            let app = Router::<()>::new()
+                .route("/test", get(|| async { "ok" }))
+                .layer(builder.with_provider(provider.clone()).build());
+            let server = TestServer::new(app);
+            let response = server
+                .get("/test")
+                .add_header(header::HOST, HeaderValue::from_static(host))
+                .await;
+            assert_eq!(response.status_code(), 200);
+            let exported = collect_latest_metrics(&exporter, &provider);
+            f64_histogram_points(&exported, "http.server.request.duration")
+                .into_iter()
+                .filter_map(|(attrs, _, _)| attrs.into_iter().find(|(k, _)| k == "server.address").map(|(_, v)| v))
+                .collect()
+        }
+
+        assert_eq!(
+            server_addresses(HttpMetricsLayerBuilder::new(), "api.example.com:8080").await,
+            vec![Value::from("unknown")]
+        );
+        assert_eq!(
+            server_addresses(
+                HttpMetricsLayerBuilder::new().with_server_address("svc.internal"),
+                "api.example.com:8080"
+            )
+            .await,
+            vec![Value::from("svc.internal")]
+        );
+        let mapped = || {
+            HttpMetricsLayerBuilder::new()
+                .with_server_address_fn(|h| (h == "api.example.com").then(|| Arc::from("api.example.com")))
+        };
+        assert_eq!(
+            server_addresses(mapped(), "api.example.com:8080").await,
+            vec![Value::from("api.example.com")]
+        );
+        assert_eq!(
+            server_addresses(mapped(), "evil.example.com").await,
+            vec![Value::from("unknown")]
+        );
     }
 
     #[test]

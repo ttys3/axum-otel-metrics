@@ -106,6 +106,29 @@ The following metrics are exported following OpenTelemetry semantic conventions:
 - The HTTP response sizes in bytes
 - Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`
 
+### `server.address`
+
+The `Host` header is chosen by the client, so recording it verbatim would let anyone create an
+unbounded number of time series. By default `server.address` is therefore always `unknown`.
+Configure it on the builder:
+
+```rust
+use std::sync::Arc;
+use axum_otel_metrics::HttpMetricsLayerBuilder;
+
+// A single server name (the semconv "primary server name of the matched virtual host"):
+let metrics = HttpMetricsLayerBuilder::new()
+    .with_server_address("api.example.com")
+    .build();
+
+// Or map the request host (port stripped, taken from the URI authority / HTTP/2 `:authority`,
+// else the `Host` header) onto an allow-list; anything else records `unknown`:
+let allowed: Vec<Arc<str>> = vec![Arc::from("api.example.com"), Arc::from("www.example.com")];
+let metrics = HttpMetricsLayerBuilder::new()
+    .with_server_address_fn(move |host| allowed.iter().find(|a| a.eq_ignore_ascii_case(host)).cloned())
+    .build();
+```
+
 ## OpenTelemetry Rust Status and Releases
 
 https://opentelemetry.io/docs/languages/rust/#status-and-releases
