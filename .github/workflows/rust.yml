@@ -29,5 +29,11 @@ jobs:
         components: rustfmt, clippy
     - name: Build
       run: cargo build
-    - name: Run tests
+    - name: Clippy (default features)
+      run: cargo clippy --all-targets -- -D warnings
+    - name: Clippy (all features)
+      run: cargo clippy --all-targets --all-features -- -D warnings
+    - name: Run tests (default features)
       run: cargo test
+    - name: Run tests (bound-instruments)
+      run: cargo test --features bound-instruments
