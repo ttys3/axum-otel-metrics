@@ -51,6 +51,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::Poll::Ready;
 use std::task::{ready, Context, Poll};
@@ -648,7 +649,25 @@ struct InFlightRequest {
     start: Instant,
     path: Option<Arc<str>>,
     host: Option<Arc<str>>,
-    req_body_size: u64,
+    req_body_size: RequestBodySize,
+}
+
+/// How `http.server.request.body.size` is obtained for one request.
+enum RequestBodySize {
+    /// From `Content-Length`, or 0 for a body that is already at end of stream.
+    Known(u64),
+    /// No `Content-Length`: bytes actually read through [`RequestBody`] so far.
+    Counted(Arc<AtomicU64>),
+}
+
+impl RequestBodySize {
+    #[inline]
+    fn get(&self) -> u64 {
+        match self {
+            Self::Known(n) => *n,
+            Self::Counted(counter) => counter.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl InFlightRequest {
@@ -688,7 +707,7 @@ impl InFlightRequest {
         ];
 
         let metric = &self.guard.state.metric;
-        metric.req_body_size.record(self.req_body_size, &labels);
+        metric.req_body_size.record(self.req_body_size.get(), &labels);
         metric.req_duration.record(latency, &labels);
         // `self.guard` drops here, decrementing `req_active` by -1.
     }
@@ -724,7 +743,7 @@ impl BodyMetrics {
         ];
 
         let metric = &req.guard.state.metric;
-        metric.req_body_size.record(req.req_body_size, &labels);
+        metric.req_body_size.record(req.req_body_size.get(), &labels);
         metric.res_body_size.record(self.res_body_size, &labels);
         metric.req_duration.record(latency, &labels);
     }
@@ -821,9 +840,66 @@ impl<B: HttpBody> HttpBody for ResponseBody<B> {
     }
 }
 
-impl<S, R, ResBody> Service<Request<R>> for HttpMetrics<S>
+pin_project! {
+    /// Request body wrapper for [`HttpMetrics`] that counts the request bytes read by the
+    /// inner service when the request carries no `Content-Length` (e.g. chunked uploads).
+    ///
+    /// The inner service receives `Request<RequestBody<B>>`. axum's `Route`, tonic and
+    /// tower-http services are generic over the request body type and accept it as is.
+    pub struct RequestBody<B> {
+        #[pin]
+        inner: B,
+        counter: Option<Arc<AtomicU64>>,
+    }
+}
+
+impl<B> RequestBody<B> {
+    /// Consumes the wrapper and returns the inner body; bytes read afterwards are not counted.
+    pub fn into_inner(self) -> B {
+        self.inner
+    }
+}
+
+impl<B: fmt::Debug> fmt::Debug for RequestBody<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestBody")
+            .field("inner", &self.inner)
+            .field("counted", &self.counter.is_some())
+            .finish()
+    }
+}
+
+impl<B: HttpBody> HttpBody for RequestBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    #[inline]
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let poll = ready!(this.inner.poll_frame(cx));
+        if let (Some(counter), Some(Ok(frame))) = (this.counter.as_ref(), &poll) {
+            if let Some(data) = frame.data_ref() {
+                counter.fetch_add(data.remaining() as u64, Ordering::Relaxed);
+            }
+        }
+        Ready(poll)
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for HttpMetrics<S>
 where
-    S: Service<Request<R>, Response = Response<ResBody>>,
+    S: Service<Request<RequestBody<ReqBody>>, Response = Response<ResBody>>,
+    ReqBody: HttpBody,
     ResBody: HttpBody,
 {
     type Response = Response<ResponseBody<ResBody>>;
@@ -834,11 +910,11 @@ where
         self.service.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<R>) -> Self::Future {
+    fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
         let matched_path = req.extensions().get::<MatchedPath>().map(MatchedPath::as_str);
         if (self.state.skipper.skip)(matched_path.unwrap_or("")) {
             return ResponseFuture {
-                inner: self.service.call(req),
+                inner: self.service.call(req.map(|inner| RequestBody { inner, counter: None })),
                 inflight: None,
             };
         }
@@ -847,10 +923,19 @@ where
         let method = MethodLabel::from_http(req.method());
         let path = intern_route(matched_path);
         let host = self.state.server_address.resolve(&req);
-        let req_body_size = compute_request_body_size(&req);
+        // `Content-Length` is free to read and exact (hyper rejects bodies that disagree with it).
+        // Only without it is the body wrapped with a shared counter, e.g. chunked uploads.
+        let (req_body_size, counter) = match content_length(&req) {
+            Some(len) => (RequestBodySize::Known(len), None),
+            None if req.body().is_end_stream() => (RequestBodySize::Known(0), None),
+            None => {
+                let counter = Arc::new(AtomicU64::new(0));
+                (RequestBodySize::Counted(Arc::clone(&counter)), Some(counter))
+            }
+        };
         let start = Instant::now();
 
-        let inner = self.service.call(req);
+        let inner = self.service.call(req.map(|inner| RequestBody { inner, counter }));
 
         // ref https://github.com/open-telemetry/semantic-conventions/blob/main/docs/http/http-metrics.md#metric-httpserveractive_requests
         // http.request.method and url.scheme is required
@@ -879,12 +964,13 @@ where
 }
 
 #[inline]
-fn compute_request_body_size<T>(req: &Request<T>) -> u64 {
+fn content_length<T>(req: &Request<T>) -> Option<u64> {
     req.headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0)
+        .get(http::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse::<u64>()
+        .ok()
 }
 
 impl<F, B: HttpBody, E> Future for ResponseFuture<F>
@@ -1099,7 +1185,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(|_req: axum::http::Request<axum::body::Body>| async {
+            tower::service_fn(|_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| async {
                 std::future::pending::<Result<axum::http::Response<axum::body::Body>, std::convert::Infallible>>().await
             }),
         );
@@ -1343,7 +1429,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(move |_req: axum::http::Request<axum::body::Body>| {
+            tower::service_fn(move |_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| {
                 let body = body_slot_svc.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(axum::http::Response::new(body)) }
             }),
@@ -1416,7 +1502,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(move |_req: axum::http::Request<axum::body::Body>| {
+            tower::service_fn(move |_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| {
                 let body = body_slot_svc.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(axum::http::Response::new(body)) }
             }),
@@ -1519,7 +1605,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(move |_req: axum::http::Request<axum::body::Body>| {
+            tower::service_fn(move |_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| {
                 let body = body_slot_svc.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(axum::http::Response::new(body)) }
             }),
@@ -1606,6 +1692,8 @@ mod tests {
         fn assert_sync<T: Sync + 'static>() {}
 
         assert_send::<crate::ResponseBody<axum::body::Body>>();
+        assert_send::<crate::RequestBody<axum::body::Body>>();
+        assert_sync::<crate::RequestBody<http_body_util::Full<axum::body::Bytes>>>();
         assert_sync::<crate::ResponseBody<http_body_util::Full<axum::body::Bytes>>>();
         assert_send::<crate::ResponseFuture<axum::routing::future::RouteFuture<std::convert::Infallible>>>();
     }
@@ -1624,15 +1712,15 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let full_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+        let full_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"payload-full"))))
         }));
-        let empty_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+        let empty_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
             let mut res = Response::new(Empty::<Bytes>::new());
             *res.status_mut() = StatusCode::NO_CONTENT;
             Ok::<_, Infallible>(res)
         }));
-        let pending_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+        let pending_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
             std::future::pending::<Result<Response<Empty<Bytes>>, Infallible>>().await
         }));
 
@@ -1684,7 +1772,7 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, Infallible>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
+                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<crate::RequestBody<axum::body::Body>>| {
                     let b = body_slot_svc.lock().unwrap().take().unwrap();
                     async move { Ok::<_, Infallible>(Response::new(b)) }
                 }));
@@ -1711,7 +1799,7 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, Infallible>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
+                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<crate::RequestBody<axum::body::Body>>| {
                     let b = body_slot_svc.lock().unwrap().take().unwrap();
                     async move { Ok::<_, Infallible>(Response::new(b)) }
                 }));
@@ -1745,7 +1833,7 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, std::io::Error>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
+                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<crate::RequestBody<axum::body::Body>>| {
                     let b = body_slot_svc.lock().unwrap().take().unwrap();
                     async move { Ok::<_, Infallible>(Response::new(b)) }
                 }));
@@ -1854,16 +1942,16 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let mut full_svc = layer.layer(tower::service_fn(|_req: Request<()>| async {
+        let mut full_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
         }));
-        let mut stream_svc = layer.layer(tower::service_fn(|_req: Request<()>| async {
+        let mut stream_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
             Ok::<_, Infallible>(Response::new(FourChunkBody(4)))
         }));
 
         // Warm up caches and OTel series lookup tables.
         for _ in 0..100 {
-            let mut req = Request::builder().method("GET").uri("/test").body(()).unwrap();
+            let mut req = Request::builder().method("GET").uri("/test").body(axum::body::Body::empty()).unwrap();
             req.headers_mut()
                 .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
             let res = full_svc.call(req).await.unwrap();
@@ -1872,7 +1960,7 @@ mod tests {
 
         let t0 = Instant::now();
         for _ in 0..ITERS {
-            let mut req = Request::builder().method("GET").uri("/test").body(()).unwrap();
+            let mut req = Request::builder().method("GET").uri("/test").body(axum::body::Body::empty()).unwrap();
             req.headers_mut()
                 .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
             let res = full_svc.call(req).await.unwrap();
@@ -1882,7 +1970,7 @@ mod tests {
 
         let t1 = Instant::now();
         for _ in 0..ITERS {
-            let mut req = Request::builder().method("GET").uri("/stream").body(()).unwrap();
+            let mut req = Request::builder().method("GET").uri("/stream").body(axum::body::Body::empty()).unwrap();
             req.headers_mut()
                 .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
             let res = stream_svc.call(req).await.unwrap();
@@ -2180,32 +2268,104 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_request_body_size_counts_chunked_and_trusts_content_length() {
+        use axum::body::{Body, Bytes};
+        use axum::http::{header, Request};
+        use http_body_util::{BodyExt, Channel};
+        use tower::{Layer, Service};
+
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new().with_provider(provider.clone()).build();
+
+        // Reads the whole request body, then answers with an empty response.
+        let mut svc = layer.layer(tower::service_fn(|req: Request<crate::RequestBody<Body>>| async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            Ok::<_, std::convert::Infallible>(axum::http::Response::new(Body::from(body.len().to_string())))
+        }));
+
+        // 1. Streamed body without Content-Length: the actual bytes read are counted.
+        let (mut tx, chunked) = Channel::<Bytes, std::convert::Infallible>::new(4);
+        let sender = tokio::spawn(async move {
+            tx.send_data(Bytes::from_static(b"hello ")).await.unwrap();
+            tx.send_data(Bytes::from_static(b"chunked")).await.unwrap();
+        });
+        let req = Request::builder().method("POST").uri("/up").body(Body::new(chunked)).unwrap();
+        let res = svc.call(req).await.unwrap();
+        assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), "13");
+        sender.await.unwrap();
+
+        let exported = collect_latest_metrics(&exporter, &provider);
+        let sizes = u64_histogram_points(&exported, "http.server.request.body.size");
+        assert_eq!(sizes.len(), 1);
+        assert_eq!((sizes[0].1, sizes[0].2), (1, 13), "chunked request bytes must be counted");
+
+        // 2. Content-Length is trusted as is (cheap path, no counter), even if the handler
+        //    stops reading early.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/up")
+            .header(header::CONTENT_LENGTH, "5")
+            .body(Body::from("12345"))
+            .unwrap();
+        let res = svc.call(req).await.unwrap();
+        let _ = res.into_body().collect().await.unwrap();
+        let exported = collect_latest_metrics(&exporter, &provider);
+        let sizes = u64_histogram_points(&exported, "http.server.request.body.size");
+        assert_eq!((sizes[0].1, sizes[0].2), (2, 18));
+
+        // 3. Empty body without Content-Length records 0 without a counter.
+        let req = Request::builder().method("POST").uri("/up").body(Body::empty()).unwrap();
+        let res = svc.call(req).await.unwrap();
+        let _ = res.into_body().collect().await.unwrap();
+        let exported = collect_latest_metrics(&exporter, &provider);
+        let sizes = u64_histogram_points(&exported, "http.server.request.body.size");
+        assert_eq!((sizes[0].1, sizes[0].2), (3, 18));
+    }
+
     #[test]
-    fn test_unit_compute_request_body_size() {
-        use crate::compute_request_body_size;
+    fn test_unit_request_body_wrapper_delegation() {
+        use crate::RequestBody;
+        use axum::body::Bytes;
+        use http_body::Body as HttpBody;
+        use http_body_util::Full;
+
+        let body = RequestBody {
+            inner: Full::new(Bytes::from_static(b"abc")),
+            counter: None,
+        };
+        assert_eq!(body.size_hint().exact(), Some(3));
+        assert!(!body.is_end_stream());
+        assert!(format!("{body:?}").contains("counted: false"));
+        assert_eq!(body.into_inner().size_hint().exact(), Some(3));
+    }
+
+    #[test]
+    fn test_unit_content_length() {
+        use crate::content_length;
         use axum::http::{header, HeaderValue, Request};
 
         let req_missing = Request::builder().body(()).unwrap();
-        assert_eq!(compute_request_body_size(&req_missing), 0);
+        assert_eq!(content_length(&req_missing), None);
 
         for (raw, expected) in [
-            ("0", 0u64),
-            ("1024", 1024),
-            ("5000000000", 5_000_000_000),
-            ("abc", 0),
-            ("-5", 0),
+            ("0", Some(0u64)),
+            ("1024", Some(1024)),
+            ("5000000000", Some(5_000_000_000)),
+            ("abc", None),
+            ("-5", None),
         ] {
             let mut req = Request::builder().body(()).unwrap();
             req.headers_mut()
                 .insert(header::CONTENT_LENGTH, HeaderValue::from_static(raw));
-            assert_eq!(compute_request_body_size(&req), expected);
+            assert_eq!(content_length(&req), expected);
         }
 
         let mut req_non_utf8 = Request::builder().body(()).unwrap();
         req_non_utf8
             .headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from_bytes(&[0xFF]).unwrap());
-        assert_eq!(compute_request_body_size(&req_non_utf8), 0);
+        assert_eq!(content_length(&req_non_utf8), None);
     }
 
     #[tokio::test]
@@ -2257,7 +2417,7 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let mut svc = layer.layer(tower::service_fn(|_req: Request<()>| {
+        let mut svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| {
             std::future::ready(Ok::<_, Infallible>(Response::new(SizedTestBody(Some(Bytes::from_static(
                 b"0123456789abcdef",
             ))))))
@@ -2266,7 +2426,7 @@ mod tests {
         let req = Request::builder()
             .method(Method::from_bytes(b"PURGE").unwrap())
             .uri("/no-matched-path")
-            .body(())
+            .body(axum::body::Body::empty())
             .unwrap();
 
         let fut = svc.call(req);
@@ -2302,12 +2462,12 @@ mod tests {
         //    `error.type` (no status code, no response body size).
         let (exporter_err, provider_err) = create_in_memory_provider();
         let layer_err = HttpMetricsLayerBuilder::new().with_provider(provider_err.clone()).build();
-        let mut err_svc = layer_err.layer(tower::service_fn(|_req: Request<()>| async {
+        let mut err_svc = layer_err.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
             Err::<Response<axum::body::Body>, &'static str>("inner failure")
         }));
 
         let err = err_svc
-            .call(Request::builder().method("GET").uri("/fail").body(()).unwrap())
+            .call(Request::builder().method("GET").uri("/fail").body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap_err();
         assert_eq!(err, "inner failure");
