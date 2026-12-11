@@ -110,9 +110,11 @@ The following metrics are exported following OpenTelemetry semantic conventions:
 
 https://opentelemetry.io/docs/languages/rust/#status-and-releases
 
+The current status of the major functional components for OpenTelemetry Rust is as follows:
+
 | Traces | Metrics | Logs |
 |--------|---------|------|
-| [Beta](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0232-maturity-of-otel.md#beta) | [Beta](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0232-maturity-of-otel.md#beta) | [Beta](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0232-maturity-of-otel.md#beta) |
+| [Beta](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0232-maturity-of-otel.md#beta) | [Stable](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0232-maturity-of-otel.md#stable) | [Stable](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0232-maturity-of-otel.md#stable) |
 
 ## OpenTelemetry Metrics Exporter
 
