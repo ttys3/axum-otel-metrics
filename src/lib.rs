@@ -59,7 +59,7 @@ use std::time::Instant;
 use opentelemetry::metrics::{Histogram, UpDownCounter};
 use opentelemetry::{global, KeyValue, Value};
 use opentelemetry_semantic_conventions::attribute::{
-    HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, HTTP_ROUTE, SERVER_ADDRESS, URL_SCHEME,
+    ERROR_TYPE, HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, HTTP_ROUTE, SERVER_ADDRESS, URL_SCHEME,
 };
 use opentelemetry_semantic_conventions::metric::{
     HTTP_SERVER_ACTIVE_REQUESTS, HTTP_SERVER_REQUEST_BODY_SIZE, HTTP_SERVER_REQUEST_DURATION, HTTP_SERVER_RESPONSE_BODY_SIZE,
@@ -592,20 +592,11 @@ struct InFlightRequest {
     req_body_size: u64,
 }
 
-struct BodyMetrics {
-    guard: ActiveRequestGuard,
-    start: Instant,
-    path: Option<Arc<str>>,
-    host: Option<Arc<str>>,
-    req_body_size: u64,
-    res_body_size: u64,
-    status: u16,
-}
-
-impl BodyMetrics {
-    #[inline(never)]
-    fn record(&mut self) {
-        let latency = self.start.elapsed().as_secs_f64();
+impl InFlightRequest {
+    /// Takes the `http.route` and `server.address` label values, leaving `None` behind
+    /// so a request can never be recorded twice with the interned values.
+    #[inline]
+    fn take_route_and_host(&mut self) -> (Value, Value) {
         let route_val = match self.path.take() {
             Some(p) => Value::from(p),
             None => Value::from(""),
@@ -614,11 +605,53 @@ impl BodyMetrics {
             Some(h) => Value::from(h),
             None => Value::from("unknown"),
         };
+        (route_val, host_val)
+    }
+
+    /// Records a request whose inner service returned `Err` before producing a response.
+    ///
+    /// Per the OTel HTTP semantic conventions, `http.response.status_code` is omitted because
+    /// no response was sent, and `error.type` carries the error's type name. Only
+    /// `http.server.request.duration` and `http.server.request.body.size` are recorded:
+    /// there is no response body to measure.
+    #[inline(never)]
+    fn record_error(mut self, error_type: &'static str) {
+        let latency = self.start.elapsed().as_secs_f64();
+        let (route_val, host_val) = self.take_route_and_host();
+
+        // Keys sorted lexicographically, see `BodyMetrics::record`.
+        let labels = [
+            KeyValue::new(ERROR_TYPE, error_type),
+            KeyValue::new(HTTP_REQUEST_METHOD, self.guard.method.as_str()),
+            KeyValue::new(HTTP_ROUTE, route_val),
+            KeyValue::new(SERVER_ADDRESS, host_val),
+            KeyValue::new(URL_SCHEME, self.guard.scheme.as_str()),
+        ];
+
+        let metric = &self.guard.state.metric;
+        metric.req_body_size.record(self.req_body_size, &labels);
+        metric.req_duration.record(latency, &labels);
+        // `self.guard` drops here, decrementing `req_active` by -1.
+    }
+}
+
+struct BodyMetrics {
+    req: InFlightRequest,
+    res_body_size: u64,
+    status: u16,
+}
+
+impl BodyMetrics {
+    #[inline(never)]
+    fn record(&mut self) {
+        let req = &mut self.req;
+        let latency = req.start.elapsed().as_secs_f64();
+        let (route_val, host_val) = req.take_route_and_host();
 
         // Keep keys sorted lexicographically so opentelemetry_sdk's ValueMap
         // stores a single entry per series instead of duplicating unsorted + sorted keys.
         let labels = [
-            KeyValue::new(HTTP_REQUEST_METHOD, self.guard.method.as_str()),
+            KeyValue::new(HTTP_REQUEST_METHOD, req.guard.method.as_str()),
             KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(self.status)),
             KeyValue::new(HTTP_ROUTE, route_val),
             // server.address: Name of the local HTTP server that received the request.
@@ -628,11 +661,11 @@ impl BodyMetrics {
             // 2. Host identifier of the request target if it's sent in absolute-form.
             // 3. Host identifier of the Host header
             KeyValue::new(SERVER_ADDRESS, host_val),
-            KeyValue::new(URL_SCHEME, self.guard.scheme.as_str()),
+            KeyValue::new(URL_SCHEME, req.guard.scheme.as_str()),
         ];
 
-        let metric = &self.guard.state.metric;
-        metric.req_body_size.record(self.req_body_size, &labels);
+        let metric = &req.guard.state.metric;
+        metric.req_body_size.record(req.req_body_size, &labels);
         metric.res_body_size.record(self.res_body_size, &labels);
         metric.req_duration.record(latency, &labels);
     }
@@ -642,7 +675,7 @@ impl Drop for BodyMetrics {
     #[inline]
     fn drop(&mut self) {
         self.record();
-        // `self.guard` drops right after `drop` returns, decrementing `req_active` by -1.
+        // `self.req.guard` drops right after `drop` returns, decrementing `req_active` by -1.
     }
 }
 
@@ -808,27 +841,19 @@ where
         let response = match result {
             Ok(response) => response,
             Err(err) => {
-                // Drop InFlightRequest -> ActiveRequestGuard decrements active_requests.
-                let _ = this.inflight.take();
+                // Records duration with `error.type`; dropping the guard decrements active_requests.
+                if let Some(inflight) = this.inflight.take() {
+                    inflight.record_error(std::any::type_name::<E>());
+                }
                 return Ready(Err(err));
             }
         };
 
         let metrics = match this.inflight.take() {
             None => None,
-            Some(InFlightRequest {
-                guard,
-                start,
-                path,
-                host,
-                req_body_size,
-            }) => {
+            Some(req) => {
                 let body_metrics = BodyMetrics {
-                    guard,
-                    start,
-                    path,
-                    host,
-                    req_body_size,
+                    req,
                     res_body_size: 0,
                     status: response.status().as_u16(),
                 };
@@ -2146,7 +2171,8 @@ mod tests {
         assert_eq!(get_attr("url.scheme"), Some(Value::from("https")));
         assert_eq!(get_attr("http.response.status_code"), Some(Value::I64(200)));
 
-        // 2. Verify inner Service error decrements active_requests and records 0 histograms.
+        // 2. Verify inner Service error decrements active_requests and records duration with
+        //    `error.type` (no status code, no response body size).
         let (exporter_err, provider_err) = create_in_memory_provider();
         let layer_err = HttpMetricsLayerBuilder::new().with_provider(provider_err.clone()).build();
         let mut err_svc = layer_err.layer(tower::service_fn(|_req: Request<()>| async {
@@ -2161,7 +2187,17 @@ mod tests {
 
         let exported_err = collect_latest_metrics(&exporter_err, &provider_err);
         assert_eq!(active_request_values(&exported_err)[0].1, 0);
-        assert!(f64_histogram_points(&exported_err, "http.server.request.duration").is_empty());
+        let err_dur = f64_histogram_points(&exported_err, "http.server.request.duration");
+        assert_eq!(err_dur.len(), 1);
+        assert_eq!(err_dur[0].1, 1);
+        let err_attrs = &err_dur[0].0;
+        let get_err_attr = |k: &str| err_attrs.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        assert_eq!(get_err_attr("error.type"), Some(Value::from("&str")));
+        assert_eq!(get_err_attr("http.request.method"), Some(Value::from("GET")));
+        assert_eq!(get_err_attr("http.response.status_code"), None);
+        let err_req_size = u64_histogram_points(&exported_err, "http.server.request.body.size");
+        assert_eq!(err_req_size.len(), 1);
+        assert_eq!(err_req_size[0].1, 1);
         assert!(u64_histogram_points(&exported_err, "http.server.response.body.size").is_empty());
     }
 }
