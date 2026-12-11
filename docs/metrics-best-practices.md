@@ -108,6 +108,33 @@ counter.add(1, &[
 // counter.add(1, &vec![KeyValue::new("status", "success"), KeyValue::new("action", "login")]);
 ```
 
+### Disabling Unused HTTP Metrics
+
+Each of the four built-in HTTP server instruments (`http.server.request.duration`, `http.server.request.body.size`, `http.server.response.body.size`, `http.server.active_requests`) is enabled by default and can be toggled individually on `HttpMetricsLayerBuilder`:
+
+```rust
+let metrics = HttpMetricsLayerBuilder::new()
+    .with_request_duration(true)
+    .with_request_body_size(false)
+    .with_response_body_size(false)
+    .with_active_requests(false)
+    .build();
+```
+
+Disabling unused metrics cascades into hot-path fast paths (skipping `Content-Length` parsing, per-frame body byte counting, `Instant::now()`, and active-request counter updates).
+
+### Enabling `bound-instruments` for Maximum Throughput
+
+With `opentelemetry` 0.33+, you can opt into pre-bound metric instruments (`BoundUpDownCounter` and a bounded thread-local `BoundHistogram` cache) to eliminate per-request SDK attribute hashing and map lookups:
+
+```toml
+[dependencies]
+axum-otel-metrics = { version = "0.14", features = ["bound-instruments"] }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "experimental_metrics_bound_instruments"] }
+```
+
+This feature is opt-in because `opentelemetry_sdk` must also compile with `experimental_metrics_bound_instruments` enabled; if only `opentelemetry` enables it without the SDK feature, `opentelemetry_sdk` falls back to no-op bound instruments.
+
 ---
 
 ## 6. Tuning Histogram Buckets
