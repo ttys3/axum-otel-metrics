@@ -53,7 +53,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll::Ready;
 use std::task::{ready, Context, Poll};
 use std::time::Instant;
@@ -84,6 +84,46 @@ pub struct Metric {
     pub req_active: UpDownCounter<i64>,
 }
 
+/// Per-layer toggles controlling which HTTP server metrics are recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EnabledMetrics {
+    req_duration: bool,
+    req_body_size: bool,
+    res_body_size: bool,
+    req_active: bool,
+}
+
+impl Default for EnabledMetrics {
+    fn default() -> Self {
+        Self {
+            req_duration: true,
+            req_body_size: true,
+            res_body_size: true,
+            req_active: true,
+        }
+    }
+}
+
+impl EnabledMetrics {
+    #[inline]
+    const fn any(self) -> bool {
+        self.req_duration || self.req_body_size || self.res_body_size || self.req_active
+    }
+
+    #[inline]
+    const fn any_histogram(self) -> bool {
+        self.req_duration || self.req_body_size || self.res_body_size
+    }
+
+    #[inline]
+    const fn needs_body_tracking(self) -> bool {
+        self.req_duration || self.res_body_size || self.req_active
+    }
+}
+
+#[cfg(feature = "bound-instruments")]
+static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Shared state holding metric instruments, path skipper, and TLS configuration.
 #[derive(Clone)]
 pub struct MetricState {
@@ -100,17 +140,45 @@ pub struct MetricState {
     /// Source of the `server.address` label value.
     server_address: ServerAddressSource,
 
+    /// Which metrics are enabled for this layer.
+    enabled: EnabledMetrics,
+
+    /// Unique identifier for this `MetricState`, namespacing thread-local bound caches
+    /// so multiple layers with distinct `MeterProvider`s on the same thread never collide.
+    #[cfg(feature = "bound-instruments")]
+    state_id: u64,
+
     /// Pre-built `(http.request.method, url.scheme)` label pairs for `http.server.active_requests`,
     /// indexed by `[MethodLabel as usize][SchemeLabel as usize]`.
     active_attrs: [[[KeyValue; 2]; 2]; 10],
+
+    /// Lazily bound `http.server.active_requests` instruments indexed by
+    /// `[MethodLabel as usize][SchemeLabel as usize]`.
+    ///
+    /// Initialized lazily on first actual request for each `(method, scheme)` pair so unused
+    /// series are never pre-registered in the SDK's cumulative `ValueMap`.
+    #[cfg(feature = "bound-instruments")]
+    bound_active: Arc<[[OnceLock<opentelemetry::metrics::BoundUpDownCounter<i64>>; 2]; 10]>,
 }
 
 impl MetricState {
     #[inline]
     fn add_active(&self, delta: i64, method: MethodLabel, scheme: SchemeLabel) {
-        self.metric
-            .req_active
-            .add(delta, &self.active_attrs[method as usize][scheme as usize]);
+        #[cfg(feature = "bound-instruments")]
+        {
+            let bound = self.bound_active[method as usize][scheme as usize].get_or_init(|| {
+                self.metric
+                    .req_active
+                    .bind(&self.active_attrs[method as usize][scheme as usize])
+            });
+            bound.add(delta);
+        }
+        #[cfg(not(feature = "bound-instruments"))]
+        {
+            self.metric
+                .req_active
+                .add(delta, &self.active_attrs[method as usize][scheme as usize]);
+        }
     }
 }
 
@@ -262,9 +330,105 @@ fn build_active_attrs() -> [[[KeyValue; 2]; 2]; 10] {
 
 const ROUTE_CACHE_SETS: usize = 64;
 const MAX_CACHED_ROUTE_LEN: usize = 512;
+const MAX_STATIC_ROUTES: usize = 256;
+const MAX_STATIC_ROUTE_BYTES: usize = 16 * 1024;
+
+/// Route label representation avoiding atomic refcounting for bounded static route templates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RouteLabel {
+    Empty,
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+impl RouteLabel {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Static(s) => s,
+            Self::Shared(s) => s.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn into_value(self) -> Value {
+        match self {
+            Self::Empty => Value::from(""),
+            Self::Static(s) => Value::from(s),
+            Self::Shared(s) => Value::from(s),
+        }
+    }
+
+    #[cfg(any(feature = "bound-instruments", test))]
+    #[inline]
+    fn to_value(&self) -> Value {
+        match self {
+            Self::Empty => Value::from(""),
+            Self::Static(s) => Value::from(*s),
+            Self::Shared(s) => Value::from(Arc::clone(s)),
+        }
+    }
+
+    #[cfg(any(feature = "bound-instruments", test))]
+    #[inline]
+    fn eq_fast(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Static(a), Self::Static(b)) => std::ptr::eq(*a, *b) || *a == *b,
+            (Self::Shared(a), Self::Shared(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+            _ => self.as_str() == other.as_str(),
+        }
+    }
+}
+
+/// Process-wide bounded pool that interns up to [`MAX_STATIC_ROUTES`] / [`MAX_STATIC_ROUTE_BYTES`]
+/// route templates as `&'static str`, eliminating atomic refcount traffic on the hot path.
+///
+/// Once either cap is reached, additional routes fall back to [`RouteLabel::Shared`], guaranteeing
+/// strictly bounded permanent memory even for dynamically constructed routers.
+struct StaticRoutePool {
+    routes: Vec<&'static str>,
+    total_bytes: usize,
+}
+
+impl StaticRoutePool {
+    fn new() -> Self {
+        Self {
+            routes: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn intern(&mut self, s: &str) -> RouteLabel {
+        if let Some(&existing) = self.routes.iter().find(|&&r| r == s) {
+            return RouteLabel::Static(existing);
+        }
+        if self.routes.len() < MAX_STATIC_ROUTES && self.total_bytes.saturating_add(s.len()) <= MAX_STATIC_ROUTE_BYTES {
+            let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+            self.routes.push(leaked);
+            self.total_bytes += leaked.len();
+            RouteLabel::Static(leaked)
+        } else {
+            RouteLabel::Shared(Arc::from(s))
+        }
+    }
+}
+
+static STATIC_ROUTE_POOL: OnceLock<Mutex<StaticRoutePool>> = OnceLock::new();
+
+#[cold]
+#[inline(never)]
+fn intern_route_global(s: &str) -> RouteLabel {
+    let pool = STATIC_ROUTE_POOL.get_or_init(|| Mutex::new(StaticRoutePool::new()));
+    match pool.lock() {
+        Ok(mut guard) => guard.intern(s),
+        Err(poisoned) => poisoned.into_inner().intern(s),
+    }
+}
 
 struct RouteCache {
-    sets: [[Option<Arc<str>>; 2]; ROUTE_CACHE_SETS],
+    sets: [[Option<(RouteLabel, u64)>; 2]; ROUTE_CACHE_SETS],
 }
 
 impl RouteCache {
@@ -275,36 +439,67 @@ impl RouteCache {
     }
 
     #[inline]
-    fn intern(&mut self, s: &str) -> Arc<str> {
-        let idx = hash_str(s) & (ROUTE_CACHE_SETS - 1);
+    fn intern(&mut self, s: &str) -> (RouteLabel, u64) {
+        self.intern_with(s, intern_route_global)
+    }
+
+    #[inline]
+    fn intern_with(&mut self, s: &str, on_miss: impl FnOnce(&str) -> RouteLabel) -> (RouteLabel, u64) {
+        let hash = hash_str_u64(s);
+        let idx = (hash as usize) & (ROUTE_CACHE_SETS - 1);
         let set = &mut self.sets[idx];
-        if let Some(a) = &set[0] {
-            if a.as_ref() == s {
-                return Arc::clone(a);
+        if let Some((a, h)) = &set[0] {
+            if *h == hash && a.as_str() == s {
+                return (a.clone(), hash);
             }
         }
-        if let Some(b) = &set[1] {
-            if b.as_ref() == s {
-                let arc = Arc::clone(b);
+        if let Some((b, h)) = &set[1] {
+            if *h == hash && b.as_str() == s {
+                let label = b.clone();
                 set.swap(0, 1);
-                return arc;
+                return (label, hash);
             }
         }
-        let arc: Arc<str> = Arc::from(s);
+        let label = on_miss(s);
         set[1] = set[0].take();
-        set[0] = Some(Arc::clone(&arc));
-        arc
+        set[0] = Some((label.clone(), hash));
+        (label, hash)
     }
 }
 
+/// Longest `server.address` value the bound-instrument cache keys on; longer values (a DNS name
+/// is at most 253 bytes) are recorded through the unbound path.
+#[cfg(any(feature = "bound-instruments", test))]
+const MAX_CACHED_HOST_LEN: usize = 253;
+
+const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
 #[inline]
-fn hash_str(s: &str) -> usize {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in s.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+fn fx_mix(h: u64, word: u64) -> u64 {
+    (h.rotate_left(5) ^ word).wrapping_mul(FX_HASH_K)
+}
+
+#[inline]
+fn hash_bytes_u64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = FX_HASH_K;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        h = fx_mix(h, u64::from_le_bytes(*chunk));
     }
-    (h ^ (h >> 32)) as usize
+    if !rem.is_empty() {
+        let mut tail: u64 = 0;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = fx_mix(h, tail);
+    }
+    h = fx_mix(h, bytes.len() as u64);
+    h ^ (h >> 32)
+}
+
+#[inline]
+fn hash_str_u64(s: &str) -> u64 {
+    hash_bytes_u64(s.as_bytes())
 }
 
 thread_local! {
@@ -312,15 +507,17 @@ thread_local! {
 }
 
 #[inline]
-fn intern_route(matched_path: Option<&str>) -> Option<Arc<str>> {
-    let s = matched_path?;
+fn intern_route(matched_path: Option<&str>) -> (RouteLabel, u64) {
+    let Some(s) = matched_path else {
+        return (RouteLabel::Empty, 0);
+    };
     if s.is_empty() {
-        return None;
+        return (RouteLabel::Empty, 0);
     }
     if s.len() > MAX_CACHED_ROUTE_LEN {
-        return Some(Arc::from(s));
+        return (RouteLabel::Shared(Arc::from(s)), 0);
     }
-    Some(ROUTE_CACHE.with(|cache| cache.borrow_mut().intern(s)))
+    ROUTE_CACHE.with(|cache| cache.borrow_mut().intern(s))
 }
 
 /// Callback that maps a request's host identifier to the `server.address` label value.
@@ -383,6 +580,226 @@ fn strip_port(authority: &str) -> &str {
         // A host part that still contains ':' is an unbracketed IPv6 literal, not `host:port`.
         Some((host, port)) if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => host,
         _ => authority,
+    }
+}
+
+#[cfg(feature = "bound-instruments")]
+mod bound_cache {
+    use super::{
+        fx_mix, EnabledMetrics, MethodLabel, MetricState, RouteLabel, SchemeLabel, MAX_CACHED_HOST_LEN, MAX_CACHED_ROUTE_LEN,
+    };
+    use opentelemetry::metrics::BoundHistogram;
+    use opentelemetry::{KeyValue, Value};
+    use opentelemetry_semantic_conventions::attribute::{
+        HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, HTTP_ROUTE, SERVER_ADDRESS, URL_SCHEME,
+    };
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    const BOUND_CACHE_SETS: usize = 128;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct PackedMeta(u32);
+
+    impl PackedMeta {
+        #[inline]
+        const fn new(status: u16, method: MethodLabel, scheme: SchemeLabel) -> Self {
+            Self((status as u32) | ((method as u32) << 16) | ((scheme as u32) << 24))
+        }
+    }
+
+    struct BoundHistogramEntry {
+        state_id: u64,
+        meta: PackedMeta,
+        series_hash: u64,
+        route: RouteLabel,
+        host: Option<Arc<str>>,
+        req_duration: Option<BoundHistogram<f64>>,
+        req_body_size: Option<BoundHistogram<u64>>,
+        res_body_size: Option<BoundHistogram<u64>>,
+    }
+
+    impl BoundHistogramEntry {
+        #[inline]
+        fn matches(
+            &self,
+            state_id: u64,
+            meta: PackedMeta,
+            series_hash: u64,
+            route: &RouteLabel,
+            host: &Option<Arc<str>>,
+        ) -> bool {
+            if self.state_id != state_id || self.meta != meta || self.series_hash != series_hash {
+                return false;
+            }
+            if !self.route.eq_fast(route) {
+                return false;
+            }
+            match (&self.host, host) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+                _ => false,
+            }
+        }
+
+        #[inline]
+        fn record(&self, latency: Option<f64>, req_body_size: u64, res_body_size: u64) {
+            if let Some(h) = &self.req_body_size {
+                h.record(req_body_size);
+            }
+            if let Some(h) = &self.res_body_size {
+                h.record(res_body_size);
+            }
+            if let (Some(h), Some(lat)) = (&self.req_duration, latency) {
+                h.record(lat);
+            }
+        }
+    }
+
+    struct BoundHistogramCache {
+        sets: [[Option<BoundHistogramEntry>; 2]; BOUND_CACHE_SETS],
+    }
+
+    impl BoundHistogramCache {
+        const fn new() -> Self {
+            Self {
+                sets: [const { [None, None] }; BOUND_CACHE_SETS],
+            }
+        }
+
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        fn record(
+            &mut self,
+            state: &MetricState,
+            method: MethodLabel,
+            scheme: SchemeLabel,
+            status: u16,
+            route: &RouteLabel,
+            route_hash: u64,
+            host: &Option<Arc<str>>,
+            host_hash: u64,
+            latency: Option<f64>,
+            req_body_size: u64,
+            res_body_size: u64,
+        ) {
+            let meta = PackedMeta::new(status, method, scheme);
+            let series_hash = route_hash ^ host_hash.rotate_left(17);
+            let bucket_hash = fx_mix(fx_mix(state.state_id, u64::from(meta.0)), series_hash);
+            let idx = ((bucket_hash ^ (bucket_hash >> 32)) as usize) & (BOUND_CACHE_SETS - 1);
+            let set = &mut self.sets[idx];
+
+            if let Some(entry) = &set[0] {
+                if entry.matches(state.state_id, meta, series_hash, route, host) {
+                    entry.record(latency, req_body_size, res_body_size);
+                    return;
+                }
+            }
+            if let Some(entry) = &set[1] {
+                if entry.matches(state.state_id, meta, series_hash, route, host) {
+                    entry.record(latency, req_body_size, res_body_size);
+                    set.swap(0, 1);
+                    return;
+                }
+            }
+
+            let entry = Self::bind_entry(state, method, scheme, status, meta, series_hash, route, host);
+            entry.record(latency, req_body_size, res_body_size);
+            set[1] = set[0].take();
+            set[0] = Some(entry);
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn bind_entry(
+            state: &MetricState,
+            method: MethodLabel,
+            scheme: SchemeLabel,
+            status: u16,
+            meta: PackedMeta,
+            series_hash: u64,
+            route: &RouteLabel,
+            host: &Option<Arc<str>>,
+        ) -> BoundHistogramEntry {
+            let enabled: EnabledMetrics = state.enabled;
+            let metric = &state.metric;
+            let bind = |labels: &[KeyValue]| {
+                (
+                    enabled.req_duration.then(|| metric.req_duration.bind(labels)),
+                    enabled.req_body_size.then(|| metric.req_body_size.bind(labels)),
+                    enabled.res_body_size.then(|| metric.res_body_size.bind(labels)),
+                )
+            };
+
+            // Keys sorted lexicographically, as in `BodyMetrics::record`; `server.address` is
+            // omitted when no source resolves it.
+            let method = KeyValue::new(HTTP_REQUEST_METHOD, method.as_str());
+            let status = KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(status));
+            let route_kv = KeyValue::new(HTTP_ROUTE, route.to_value());
+            let scheme = KeyValue::new(URL_SCHEME, scheme.as_str());
+            let (req_duration, req_body_size, res_body_size) = match host {
+                Some(h) => bind(&[
+                    method,
+                    status,
+                    route_kv,
+                    KeyValue::new(SERVER_ADDRESS, Value::from(Arc::clone(h))),
+                    scheme,
+                ]),
+                None => bind(&[method, status, route_kv, scheme]),
+            };
+
+            BoundHistogramEntry {
+                state_id: state.state_id,
+                meta,
+                series_hash,
+                route: route.clone(),
+                host: host.as_ref().map(Arc::clone),
+                req_duration,
+                req_body_size,
+                res_body_size,
+            }
+        }
+    }
+
+    thread_local! {
+        static BOUND_HISTOGRAM_CACHE: RefCell<BoundHistogramCache> = const { RefCell::new(BoundHistogramCache::new()) };
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_record_bound(
+        state: &MetricState,
+        method: MethodLabel,
+        scheme: SchemeLabel,
+        status: u16,
+        route: &RouteLabel,
+        route_hash: u64,
+        host: &Option<Arc<str>>,
+        host_hash: u64,
+        latency: Option<f64>,
+        req_body_size: u64,
+        res_body_size: u64,
+    ) -> bool {
+        if route.as_str().len() > MAX_CACHED_ROUTE_LEN || host.as_deref().is_some_and(|h| h.len() > MAX_CACHED_HOST_LEN) {
+            return false;
+        }
+        BOUND_HISTOGRAM_CACHE.with(|cache| {
+            cache.borrow_mut().record(
+                state,
+                method,
+                scheme,
+                status,
+                route,
+                route_hash,
+                host,
+                host_hash,
+                latency,
+                req_body_size,
+                res_body_size,
+            );
+        });
+        true
     }
 }
 
@@ -471,6 +888,7 @@ pub struct HttpMetricsLayerBuilder {
     skipper: PathSkipper,
     is_tls: bool,
     server_address: ServerAddressSource,
+    enabled: EnabledMetrics,
     duration_buckets: Option<Vec<f64>>,
     size_buckets: Option<Vec<f64>>,
     provider: Option<Arc<dyn opentelemetry::metrics::MeterProvider + Send + Sync>>,
@@ -548,6 +966,39 @@ impl HttpMetricsLayerBuilder {
         self
     }
 
+    /// Enable or disable recording `http.server.request.duration` (enabled by default).
+    ///
+    /// When disabled, the middleware avoids calling `Instant::now()` on every request.
+    pub fn with_request_duration(mut self, enabled: bool) -> Self {
+        self.enabled.req_duration = enabled;
+        self
+    }
+
+    /// Enable or disable recording `http.server.request.body.size` (enabled by default).
+    ///
+    /// When disabled, the middleware skips inspecting the `Content-Length` header and never
+    /// wraps the request body to count bytes.
+    pub fn with_request_body_size(mut self, enabled: bool) -> Self {
+        self.enabled.req_body_size = enabled;
+        self
+    }
+
+    /// Enable or disable recording `http.server.response.body.size` (enabled by default).
+    ///
+    /// When disabled, the middleware skips counting response body bytes per frame.
+    pub fn with_response_body_size(mut self, enabled: bool) -> Self {
+        self.enabled.res_body_size = enabled;
+        self
+    }
+
+    /// Enable or disable recording `http.server.active_requests` (enabled by default).
+    ///
+    /// When disabled, the middleware skips incrementing and decrementing the active-request counter.
+    pub fn with_active_requests(mut self, enabled: bool) -> Self {
+        self.enabled.req_active = enabled;
+        self
+    }
+
     /// Set a custom [`MeterProvider`](opentelemetry::metrics::MeterProvider). Defaults to the global provider.
     pub fn with_provider<P>(mut self, provider: P) -> Self
     where
@@ -611,7 +1062,12 @@ impl HttpMetricsLayerBuilder {
             skipper: self.skipper,
             is_tls: self.is_tls,
             server_address: self.server_address,
+            enabled: self.enabled,
+            #[cfg(feature = "bound-instruments")]
+            state_id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             active_attrs: build_active_attrs(),
+            #[cfg(feature = "bound-instruments")]
+            bound_active: Arc::new(std::array::from_fn(|_| [OnceLock::new(), OnceLock::new()])),
         };
 
         HttpMetricsLayer {
@@ -645,21 +1101,28 @@ struct ActiveRequestGuard {
 impl Drop for ActiveRequestGuard {
     #[inline]
     fn drop(&mut self) {
-        self.state.add_active(-1, self.method, self.scheme);
+        if self.state.enabled.req_active {
+            self.state.add_active(-1, self.method, self.scheme);
+        }
     }
 }
 
 struct InFlightRequest {
     guard: ActiveRequestGuard,
-    start: Instant,
-    path: Option<Arc<str>>,
+    start: Option<Instant>,
+    path: RouteLabel,
+    #[cfg(feature = "bound-instruments")]
+    route_hash: u64,
     host: Option<Arc<str>>,
+    #[cfg(feature = "bound-instruments")]
+    host_hash: u64,
     req_body_size: RequestBodySize,
 }
 
 /// How `http.server.request.body.size` is obtained for one request.
 enum RequestBodySize {
-    /// From `Content-Length`, or 0 for a body that is already at end of stream.
+    /// From `Content-Length`, or 0 for a body that is already at end of stream (or when
+    /// `http.server.request.body.size` is disabled).
     Known(u64),
     /// No `Content-Length`: bytes the inner service read through [`RequestBody`] by the time
     /// the request is recorded (response end or error). Unread bytes are not counted.
@@ -677,17 +1140,14 @@ impl RequestBodySize {
 }
 
 impl InFlightRequest {
-    /// Takes the `http.route` and `server.address` label values, leaving `None` behind
+    /// Takes the `http.route` and `server.address` label values, leaving empty values behind
     /// so a request can never be recorded twice with the interned values.
     ///
     /// `server.address` is Opt-In for HTTP server metrics, so it is `None` (attribute omitted)
     /// unless a source is configured and resolves for this request.
     #[inline]
     fn take_route_and_host(&mut self) -> (Value, Option<Value>) {
-        let route_val = match self.path.take() {
-            Some(p) => Value::from(p),
-            None => Value::from(""),
-        };
+        let route_val = std::mem::replace(&mut self.path, RouteLabel::Empty).into_value();
         (route_val, self.host.take().map(Value::from))
     }
 
@@ -695,18 +1155,27 @@ impl InFlightRequest {
     ///
     /// Per the OTel HTTP semantic conventions, `http.response.status_code` is omitted because
     /// no response was sent, and `error.type` is `_OTHER`. Only
-    /// `http.server.request.duration` and `http.server.request.body.size` are recorded:
-    /// there is no response body to measure.
+    /// `http.server.request.duration` and `http.server.request.body.size` are recorded (each
+    /// only if enabled): there is no response body to measure. Errors are rare, so this always
+    /// takes the unbound path.
     #[inline(never)]
     fn record_error(mut self, error_type: &'static str) {
-        let latency = self.start.elapsed().as_secs_f64();
+        let enabled = self.guard.state.enabled;
+        if !(enabled.req_duration || enabled.req_body_size) {
+            return;
+        }
+        let latency = self.start.map(|s| s.elapsed().as_secs_f64());
         let (route_val, host_val) = self.take_route_and_host();
 
         let req_body_size = self.req_body_size.get();
         let metric = &self.guard.state.metric;
         let record = |labels: &[KeyValue]| {
-            metric.req_body_size.record(req_body_size, labels);
-            metric.req_duration.record(latency, labels);
+            if enabled.req_body_size {
+                metric.req_body_size.record(req_body_size, labels);
+            }
+            if let Some(latency) = latency {
+                metric.req_duration.record(latency, labels);
+            }
         };
 
         // Keys sorted lexicographically, see `BodyMetrics::record`.
@@ -718,7 +1187,7 @@ impl InFlightRequest {
             Some(host) => record(&[error, method, route, KeyValue::new(SERVER_ADDRESS, host), scheme]),
             None => record(&[error, method, route, scheme]),
         }
-        // `self.guard` drops here, decrementing `req_active` by -1.
+        // `self.guard` drops here, decrementing `req_active` by -1 if enabled.
     }
 }
 
@@ -732,16 +1201,44 @@ impl BodyMetrics {
     #[inline(never)]
     fn record(&mut self) {
         let req = &mut self.req;
-        let latency = req.start.elapsed().as_secs_f64();
-        let (route_val, host_val) = req.take_route_and_host();
+        let enabled = req.guard.state.enabled;
+        if !enabled.any_histogram() {
+            return;
+        }
 
+        let latency = req.start.map(|s| s.elapsed().as_secs_f64());
         let req_body_size = req.req_body_size.get();
         let res_body_size = self.res_body_size;
+
+        #[cfg(feature = "bound-instruments")]
+        if bound_cache::try_record_bound(
+            &req.guard.state,
+            req.guard.method,
+            req.guard.scheme,
+            self.status,
+            &req.path,
+            req.route_hash,
+            &req.host,
+            req.host_hash,
+            latency,
+            req_body_size,
+            res_body_size,
+        ) {
+            return;
+        }
+
+        let (route_val, host_val) = req.take_route_and_host();
         let metric = &req.guard.state.metric;
         let record = |labels: &[KeyValue]| {
-            metric.req_body_size.record(req_body_size, labels);
-            metric.res_body_size.record(res_body_size, labels);
-            metric.req_duration.record(latency, labels);
+            if enabled.req_body_size {
+                metric.req_body_size.record(req_body_size, labels);
+            }
+            if enabled.res_body_size {
+                metric.res_body_size.record(res_body_size, labels);
+            }
+            if let Some(latency) = latency {
+                metric.req_duration.record(latency, labels);
+            }
         };
 
         // Keep keys sorted lexicographically so opentelemetry_sdk's ValueMap
@@ -766,8 +1263,10 @@ impl BodyMetrics {
 impl Drop for BodyMetrics {
     #[inline]
     fn drop(&mut self) {
-        self.record();
-        // `self.req.guard` drops right after `drop` returns, decrementing `req_active` by -1.
+        if self.req.guard.state.enabled.any_histogram() {
+            self.record();
+        }
+        // `self.req.guard` drops right after `drop` returns, decrementing `req_active` by -1 if enabled.
     }
 }
 
@@ -825,7 +1324,9 @@ impl<B: HttpBody> HttpBody for ResponseBody<B> {
             match &poll {
                 Some(Ok(frame)) => {
                     let is_end = if let Some(data) = frame.data_ref() {
-                        metrics.res_body_size = metrics.res_body_size.saturating_add(data.remaining() as u64);
+                        if metrics.req.guard.state.enabled.res_body_size {
+                            metrics.res_body_size = metrics.res_body_size.saturating_add(data.remaining() as u64);
+                        }
                         this.inner.is_end_stream()
                     } else {
                         frame.is_trailers() || this.inner.is_end_stream()
@@ -912,6 +1413,14 @@ where
     }
 
     fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
+        let enabled = self.state.enabled;
+        if !enabled.any() {
+            return ResponseFuture {
+                inner: self.service.call(req.map(Body::new)),
+                inflight: None,
+            };
+        }
+
         let matched_path = req.extensions().get::<MatchedPath>().map(MatchedPath::as_str);
         if (self.state.skipper.skip)(matched_path.unwrap_or("")) {
             return ResponseFuture {
@@ -920,13 +1429,48 @@ where
             };
         }
 
-        let scheme = detect_scheme(self.state.is_tls, req.headers());
+        let need_histograms = enabled.any_histogram();
         let method = MethodLabel::from_http(req.method());
-        let path = intern_route(matched_path);
-        let host = self.state.server_address.resolve(&req);
+        let (path, route_hash) = if need_histograms {
+            intern_route(matched_path)
+        } else {
+            (RouteLabel::Empty, 0)
+        };
+        let host = if need_histograms {
+            self.state.server_address.resolve(&req)
+        } else {
+            None
+        };
+        #[cfg(feature = "bound-instruments")]
+        let host_hash = host.as_deref().map_or(0, hash_str_u64);
+
+        // Count the headers already looked at, so a request carrying nothing else can skip the
+        // forwarded-proto lookups in `detect_scheme`.
+        let headers = req.headers();
+        let header_count = headers.len();
+        let mut known_headers = usize::from(header_count > 0 && headers.contains_key(http::header::HOST));
+
         // `Content-Length` is free to read and exact (hyper rejects bodies that disagree with it).
         // Only without it is the body wrapped with a shared counter, e.g. chunked uploads.
-        let (req_body_size, req) = match content_length(&req) {
+        let content_length = if enabled.req_body_size && known_headers < header_count {
+            headers.get(http::header::CONTENT_LENGTH).and_then(|v| {
+                known_headers += 1;
+                parse_ascii_u64(v.as_bytes())
+            })
+        } else {
+            None
+        };
+
+        let scheme = if self.state.is_tls {
+            SchemeLabel::Https
+        } else if known_headers == header_count {
+            SchemeLabel::Http
+        } else {
+            detect_scheme(false, headers)
+        };
+
+        let (req_body_size, req) = match content_length {
+            _ if !enabled.req_body_size => (RequestBodySize::Known(0), req.map(Body::new)),
             Some(len) => (RequestBodySize::Known(len), req.map(Body::new)),
             None if req.body().is_end_stream() => (RequestBodySize::Known(0), req.map(Body::new)),
             None => {
@@ -935,7 +1479,8 @@ where
                 (size, req.map(|inner| Body::new(RequestBody { inner, counter })))
             }
         };
-        let start = Instant::now();
+
+        let start = enabled.req_duration.then(Instant::now);
 
         let inner = self.service.call(req);
 
@@ -944,7 +1489,12 @@ where
         //
         // Incremented only after the inner `call` succeeded, so a panic there cannot
         // leak a `+1`; every other exit path is balanced by `ActiveRequestGuard::drop`.
-        self.state.add_active(1, method, scheme);
+        if enabled.req_active {
+            self.state.add_active(1, method, scheme);
+        }
+
+        #[cfg(not(feature = "bound-instruments"))]
+        let _ = route_hash;
 
         let guard = ActiveRequestGuard {
             state: Arc::clone(&self.state),
@@ -958,21 +1508,41 @@ where
                 guard,
                 start,
                 path,
+                #[cfg(feature = "bound-instruments")]
+                route_hash,
                 host,
+                #[cfg(feature = "bound-instruments")]
+                host_hash,
                 req_body_size,
             }),
         }
     }
 }
 
+/// Fast ASCII decimal `u64` parser for HTTP `Content-Length` headers (`1*DIGIT` per RFC 9110).
+/// Avoids UTF-8 validation and generic radix parsing overhead.
+#[inline]
+fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
+    }
+    Some(acc)
+}
+
+#[cfg(test)]
 #[inline]
 fn content_length<T>(req: &Request<T>) -> Option<u64> {
     req.headers()
-        .get(http::header::CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .parse::<u64>()
-        .ok()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| parse_ascii_u64(v.as_bytes()))
 }
 
 impl<F, B: HttpBody, E> Future for ResponseFuture<F>
@@ -999,12 +1569,13 @@ where
         let metrics = match this.inflight.take() {
             None => None,
             Some(req) => {
+                let needs_body_tracking = req.guard.state.enabled.needs_body_tracking();
                 let body_metrics = BodyMetrics {
                     req,
                     res_body_size: 0,
                     status: response.status().as_u16(),
                 };
-                if response.body().is_end_stream() {
+                if !needs_body_tracking || response.body().is_end_stream() {
                     drop(body_metrics);
                     None
                 } else {
@@ -1991,10 +2562,46 @@ mod tests {
         }
         let stream_elapsed = t1.elapsed();
 
+        let t2 = Instant::now();
+        let duration_only_layer = HttpMetricsLayerBuilder::new()
+            .with_request_body_size(false)
+            .with_response_body_size(false)
+            .with_active_requests(false)
+            .with_provider(provider.clone())
+            .build();
+        let mut duration_only_svc = duration_only_layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
+        }));
+        for _ in 0..100 {
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/test")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.headers_mut()
+                .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
+            let res = duration_only_svc.call(req).await.unwrap();
+            let _ = res.into_body().collect().await.unwrap();
+        }
+        let t_dur = Instant::now();
+        for _ in 0..ITERS {
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/test")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.headers_mut()
+                .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
+            let res = duration_only_svc.call(req).await.unwrap();
+            let _ = res.into_body().collect().await.unwrap();
+        }
+        let duration_only_elapsed = t_dur.elapsed();
+        let _ = t2;
+
         // Skipped path via Router (so MatchedPath="/healthz" is populated)
         let app = Router::<()>::new().route("/healthz", get(|| async { "ok" })).layer(layer);
         let mut router_svc = app;
-        let t2 = Instant::now();
+        let t3 = Instant::now();
         for _ in 0..ITERS {
             let req = Request::builder()
                 .method("GET")
@@ -2004,14 +2611,16 @@ mod tests {
             let res = router_svc.call(req).await.unwrap();
             let _ = res.into_body().collect().await.unwrap();
         }
-        let skip_elapsed = t2.elapsed();
+        let skip_elapsed = t3.elapsed();
 
         let full_ns = full_elapsed.as_nanos() as f64 / ITERS as f64;
         let stream_ns = stream_elapsed.as_nanos() as f64 / ITERS as f64;
+        let duration_only_ns = duration_only_elapsed.as_nanos() as f64 / ITERS as f64;
         let skip_ns = skip_elapsed.as_nanos() as f64 / ITERS as f64;
         println!(
-            "Benchmark ({ITERS} iters): full={full_ns:.1} ns/req ({:.0} req/s), 4-chunk-stream={stream_ns:.1} ns/req ({:.0} req/s), skipped-router={skip_ns:.1} ns/req ({:.0} req/s)",
+            "Benchmark ({ITERS} iters): full={full_ns:.1} ns/req ({:.0} req/s), duration-only={duration_only_ns:.1} ns/req ({:.0} req/s), 4-chunk-stream={stream_ns:.1} ns/req ({:.0} req/s), skipped-router={skip_ns:.1} ns/req ({:.0} req/s)",
             1e9 / full_ns,
+            1e9 / duration_only_ns,
             1e9 / stream_ns,
             1e9 / skip_ns
         );
@@ -2119,22 +2728,57 @@ mod tests {
 
     #[test]
     fn test_unit_route_cache_hit_promotion_eviction_and_bounds() {
-        use crate::{hash_str, intern_route, RouteCache, MAX_CACHED_ROUTE_LEN, ROUTE_CACHE_SETS};
+        use crate::{
+            hash_bytes_u64, hash_str_u64, intern_route, RouteCache, RouteLabel, StaticRoutePool, MAX_CACHED_ROUTE_LEN,
+            MAX_STATIC_ROUTES, MAX_STATIC_ROUTE_BYTES, ROUTE_CACHE_SETS,
+        };
+        use std::collections::HashSet;
 
-        assert!(intern_route(None).is_none());
-        assert!(intern_route(Some("")).is_none());
+        // 1. Verify hash_bytes_u64 across all tail/alignment lengths 0..=33 (including NUL byte differentiation).
+        let mut seen_hashes = HashSet::new();
+        for len in 0..=33usize {
+            let buf: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(1)).collect();
+            let h = hash_bytes_u64(&buf);
+            assert_eq!(h, hash_bytes_u64(&buf), "hash must be deterministic");
+            assert!(seen_hashes.insert(h), "unexpected hash collision at len={len}");
+        }
+        assert_ne!(hash_bytes_u64(b""), hash_bytes_u64(b"\0"));
+        assert_ne!(hash_bytes_u64(b"\0"), hash_bytes_u64(b"\0\0"));
 
+        // 2. Empty and None routes resolve to RouteLabel::Empty with hash 0.
+        assert_eq!(intern_route(None), (RouteLabel::Empty, 0));
+        assert_eq!(intern_route(Some("")), (RouteLabel::Empty, 0));
+
+        // 3. Static route interning reuses identical &'static str pointer (zero atomics).
+        let (s1, h1) = intern_route(Some("/static/route/{id}"));
+        let (s2, h2) = intern_route(Some("/static/route/{id}"));
+        assert_eq!(h1, h2);
+        assert_eq!(h1, hash_str_u64("/static/route/{id}"));
+        match (&s1, &s2) {
+            (RouteLabel::Static(a), RouteLabel::Static(b)) => assert!(std::ptr::eq(*a, *b)),
+            other => panic!("expected RouteLabel::Static reuse, got {other:?}"),
+        }
+        assert!(s1.eq_fast(&s2));
+        assert_eq!(s1.to_value(), opentelemetry::Value::from("/static/route/{id}"));
+
+        // 4. Test 2-way TLS cache hit, MRU promotion, and LRU eviction using Shared labels.
+        let alloc_shared = |s: &str| RouteLabel::Shared(Arc::from(s));
         let mut cache = RouteCache::new();
-        let first = cache.intern("/users/{id}");
-        let second = cache.intern("/users/{id}");
-        assert!(Arc::ptr_eq(&first, &second), "repeat lookup must reuse cached Arc<str>");
+        let (first, _) = cache.intern_with("/users/{id}", alloc_shared);
+        let (second, _) = cache.intern_with("/users/{id}", alloc_shared);
+        match (&first, &second) {
+            (RouteLabel::Shared(a), RouteLabel::Shared(b)) => {
+                assert!(Arc::ptr_eq(a, b), "repeat lookup must reuse cached Arc<str>");
+            }
+            _ => unreachable!(),
+        }
 
         // Find 3 distinct routes colliding in the exact same 2-way associative set.
-        let target_bucket = hash_str("/collide/0") & (ROUTE_CACHE_SETS - 1);
+        let target_bucket = (hash_str_u64("/collide/0") as usize) & (ROUTE_CACHE_SETS - 1);
         let mut colliding = vec![String::from("/collide/0")];
         for i in 1..10_000usize {
             let candidate = format!("/collide/{i}");
-            if (hash_str(&candidate) & (ROUTE_CACHE_SETS - 1)) == target_bucket {
+            if ((hash_str_u64(&candidate) as usize) & (ROUTE_CACHE_SETS - 1)) == target_bucket {
                 colliding.push(candidate);
                 if colliding.len() == 3 {
                     break;
@@ -2143,29 +2787,58 @@ mod tests {
         }
         assert_eq!(colliding.len(), 3);
 
-        let r1 = cache.intern(&colliding[0]);
-        let r2 = cache.intern(&colliding[1]);
+        let unwrap_arc = |label: RouteLabel| match label {
+            RouteLabel::Shared(a) => a,
+            other => panic!("expected Shared, got {other:?}"),
+        };
+
+        let r1 = unwrap_arc(cache.intern_with(&colliding[0], alloc_shared).0);
+        let r2 = unwrap_arc(cache.intern_with(&colliding[1], alloc_shared).0);
         // Access r1 in way 1 -> must hit and promote r1 to way 0 (MRU).
-        let r1_again = cache.intern(&colliding[0]);
+        let r1_again = unwrap_arc(cache.intern_with(&colliding[0], alloc_shared).0);
         assert!(Arc::ptr_eq(&r1, &r1_again));
 
         // Inserting r3 evicts way 1 (r2), keeping r1 cached in way 1.
-        let r3 = cache.intern(&colliding[2]);
-        let r1_after_evict = cache.intern(&colliding[0]);
-        let r3_again = cache.intern(&colliding[2]);
+        let r3 = unwrap_arc(cache.intern_with(&colliding[2], alloc_shared).0);
+        let r1_after_evict = unwrap_arc(cache.intern_with(&colliding[0], alloc_shared).0);
+        let r3_again = unwrap_arc(cache.intern_with(&colliding[2], alloc_shared).0);
         assert!(Arc::ptr_eq(&r1, &r1_after_evict), "MRU route r1 must survive eviction");
         assert!(Arc::ptr_eq(&r3, &r3_again), "newly inserted route r3 must be cached");
 
-        let r2_reallocated = cache.intern(&colliding[1]);
+        let r2_reallocated = unwrap_arc(cache.intern_with(&colliding[1], alloc_shared).0);
         assert!(!Arc::ptr_eq(&r2, &r2_reallocated), "LRU route r2 must have been evicted");
 
-        // Oversized route (> MAX_CACHED_ROUTE_LEN) bypasses TLS cache without evicting entries.
-        let hot = intern_route(Some("/hot/route")).unwrap();
+        // 5. Oversized route (> MAX_CACHED_ROUTE_LEN) bypasses TLS cache without evicting entries.
+        let (hot, _) = intern_route(Some("/hot/route"));
         let oversized = format!("/{}", "a".repeat(MAX_CACHED_ROUTE_LEN + 10));
-        let oversized_arc = intern_route(Some(&oversized)).unwrap();
-        assert_eq!(oversized_arc.as_ref(), oversized.as_str());
-        let hot_after = intern_route(Some("/hot/route")).unwrap();
-        assert!(Arc::ptr_eq(&hot, &hot_after));
+        let (oversized_label, oversized_hash) = intern_route(Some(&oversized));
+        assert_eq!(oversized_hash, 0);
+        assert_eq!(oversized_label.as_str(), oversized.as_str());
+        assert!(matches!(oversized_label, RouteLabel::Shared(_)));
+        let (hot_after, _) = intern_route(Some("/hot/route"));
+        assert!(hot.eq_fast(&hot_after));
+
+        // 6. Isolated StaticRoutePool: count cap (> MAX_STATIC_ROUTES) falls back to RouteLabel::Shared.
+        let mut pool = StaticRoutePool::new();
+        for i in 0..MAX_STATIC_ROUTES {
+            let r = format!("/r/{i}");
+            assert!(matches!(pool.intern(&r), RouteLabel::Static(_)));
+        }
+        // Re-interning an existing static route still returns Static(&'static str).
+        assert!(matches!(pool.intern("/r/0"), RouteLabel::Static(_)));
+        // The (MAX_STATIC_ROUTES + 1)-th distinct route falls back to Shared(Arc<str>).
+        assert!(matches!(pool.intern("/r/overflow"), RouteLabel::Shared(_)));
+
+        // 7. Isolated StaticRoutePool: byte cap (> MAX_STATIC_ROUTE_BYTES) falls back to RouteLabel::Shared.
+        let mut byte_pool = StaticRoutePool::new();
+        let chunk = format!("/{}", "x".repeat(255)); // 256 bytes each
+        let fits = MAX_STATIC_ROUTE_BYTES / chunk.len();
+        for i in 0..fits {
+            let s = format!("/{i:04}{}", "x".repeat(chunk.len() - 5));
+            assert!(matches!(byte_pool.intern(&s), RouteLabel::Static(_)));
+        }
+        let extra = format!("/extra{}", "y".repeat(64));
+        assert!(matches!(byte_pool.intern(&extra), RouteLabel::Shared(_)));
     }
 
     #[test]
@@ -2214,6 +2887,392 @@ mod tests {
             request_host(&with_host("http://[2001:db8::1]:80/x", None)),
             Some("2001:db8::1")
         );
+    }
+
+    #[tokio::test]
+    async fn test_unit_parse_ascii_u64_and_known_header_fast_path() {
+        use crate::parse_ascii_u64;
+        use axum::http::{header, HeaderName, HeaderValue, Request, Response};
+        use http_body_util::{BodyExt, Empty};
+        use opentelemetry::Value;
+        use std::convert::Infallible;
+        use tower::{Layer, Service};
+
+        // 1. Direct ASCII u64 parser edge cases
+        assert_eq!(parse_ascii_u64(b""), None);
+        assert_eq!(parse_ascii_u64(b"0"), Some(0));
+        assert_eq!(parse_ascii_u64(b"42"), Some(42));
+        assert_eq!(parse_ascii_u64(b"18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_ascii_u64(b"18446744073709551616"), None); // u64::MAX + 1 overflow
+        assert_eq!(parse_ascii_u64(b"99999999999999999999"), None); // mul overflow
+        assert_eq!(parse_ascii_u64(b"+10"), None);
+        assert_eq!(parse_ascii_u64(b"-1"), None);
+        assert_eq!(parse_ascii_u64(b" 10"), None);
+        assert_eq!(parse_ascii_u64(b"10 "), None);
+        assert_eq!(parse_ascii_u64(b"12a3"), None);
+        assert_eq!(parse_ascii_u64(&[0xFF]), None);
+
+        // 2. Duplicate Host header + X-Forwarded-Proto: https must NOT be skipped by known_headers fast-path.
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new().with_provider(provider.clone()).build();
+        let mut svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Empty::<axum::body::Bytes>::new()))
+        }));
+
+        let mut req_dup = Request::builder()
+            .method("POST")
+            .uri("/dup")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req_dup
+            .headers_mut()
+            .append(header::HOST, HeaderValue::from_static("dup.example.com"));
+        req_dup
+            .headers_mut()
+            .append(header::HOST, HeaderValue::from_static("dup2.example.com"));
+        req_dup.headers_mut().insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("https"),
+        );
+        req_dup
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("77"));
+        let res = svc.call(req_dup).await.unwrap();
+        let _ = res.into_body().collect().await.unwrap();
+
+        let exported = collect_latest_metrics(&exporter, &provider);
+        let req_sizes = u64_histogram_points(&exported, "http.server.request.body.size");
+        assert_eq!(req_sizes.len(), 1);
+        assert_eq!(req_sizes[0].2, 77);
+        assert!(req_sizes[0]
+            .0
+            .iter()
+            .any(|(k, v)| k == "url.scheme" && *v == Value::from("https")));
+
+        // 3. Single Host + X-Forwarded-Proto: https with request_body_size disabled must still detect https.
+        let (exporter2, provider2) = create_in_memory_provider();
+        let layer2 = HttpMetricsLayerBuilder::new()
+            .with_request_body_size(false)
+            .with_provider(provider2.clone())
+            .build();
+        let mut svc2 = layer2.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Empty::<axum::body::Bytes>::new()))
+        }));
+        let mut req_https = Request::builder()
+            .method("GET")
+            .uri("/tls-hdr")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req_https
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("edge.example.com"));
+        req_https.headers_mut().insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("https"),
+        );
+        let _ = svc2.call(req_https).await.unwrap();
+
+        let exported2 = collect_latest_metrics(&exporter2, &provider2);
+        let durs2 = f64_histogram_points(&exported2, "http.server.request.duration");
+        assert_eq!(durs2.len(), 1);
+        assert!(durs2[0]
+            .0
+            .iter()
+            .any(|(k, v)| k == "url.scheme" && *v == Value::from("https")));
+    }
+
+    #[tokio::test]
+    async fn test_selective_metric_builder_toggles() {
+        use axum::body::Bytes;
+        use axum::http::{header, HeaderValue, Request, Response};
+        use http_body_util::{BodyExt, Channel, Full};
+        use std::convert::Infallible;
+        use tower::{Layer, Service};
+
+        // 1. Disable body sizes -> only duration and active_requests recorded.
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new()
+            .with_request_body_size(false)
+            .with_response_body_size(false)
+            .with_provider(provider.clone())
+            .build();
+        let mut svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello"))))
+        }));
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/a")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("100"));
+        let res = svc.call(req).await.unwrap();
+        let _ = res.into_body().collect().await.unwrap();
+
+        let exported = collect_latest_metrics(&exporter, &provider);
+        assert_eq!(f64_histogram_points(&exported, "http.server.request.duration").len(), 1);
+        assert_eq!(active_request_values(&exported).len(), 1);
+        assert_eq!(active_request_values(&exported)[0].1, 0);
+        assert!(u64_histogram_points(&exported, "http.server.request.body.size").is_empty());
+        assert!(u64_histogram_points(&exported, "http.server.response.body.size").is_empty());
+
+        // 2. Disable active_requests -> active_requests absent, all 3 histograms recorded.
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new()
+            .with_active_requests(false)
+            .with_provider(provider.clone())
+            .build();
+        let mut svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"123456"))))
+        }));
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/b")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("12"));
+        let res = svc.call(req).await.unwrap();
+        let _ = res.into_body().collect().await.unwrap();
+
+        let exported = collect_latest_metrics(&exporter, &provider);
+        assert!(active_request_values(&exported).is_empty());
+        assert_eq!(f64_histogram_points(&exported, "http.server.request.duration").len(), 1);
+        assert_eq!(u64_histogram_points(&exported, "http.server.request.body.size")[0].2, 12);
+        assert_eq!(u64_histogram_points(&exported, "http.server.response.body.size")[0].2, 6);
+
+        // 3. Disable request_duration -> duration absent, sizes + active_requests recorded.
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new()
+            .with_request_duration(false)
+            .with_provider(provider.clone())
+            .build();
+        let mut svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"xyz"))))
+        }));
+        let res = svc
+            .call(
+                Request::builder()
+                    .method("GET")
+                    .uri("/c")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = res.into_body().collect().await.unwrap();
+
+        let exported = collect_latest_metrics(&exporter, &provider);
+        assert!(f64_histogram_points(&exported, "http.server.request.duration").is_empty());
+        assert_eq!(active_request_values(&exported)[0].1, 0);
+        assert_eq!(u64_histogram_points(&exported, "http.server.response.body.size")[0].2, 3);
+
+        // 4. Active-only on a stream -> stays 1 mid-stream, returns to 0 after drop, 0 histograms.
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new()
+            .with_request_duration(false)
+            .with_request_body_size(false)
+            .with_response_body_size(false)
+            .with_provider(provider.clone())
+            .build();
+        let (mut tx, body) = Channel::<Bytes, Infallible>::new(4);
+        let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
+        let body_slot_svc = Arc::clone(&body_slot);
+        let mut svc = layer.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
+            let b = body_slot_svc.lock().unwrap().take().unwrap();
+            async move { Ok::<_, Infallible>(Response::new(b)) }
+        }));
+        let mut res = svc
+            .call(
+                Request::builder()
+                    .method("GET")
+                    .uri("/active-stream")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(active_request_values(&collect_latest_metrics(&exporter, &provider))[0].1, 1);
+        tx.send_data(Bytes::from_static(b"chunk")).await.unwrap();
+        let _ = res.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(active_request_values(&collect_latest_metrics(&exporter, &provider))[0].1, 1);
+        drop(res);
+        drop(tx);
+        let exported = collect_latest_metrics(&exporter, &provider);
+        assert_eq!(active_request_values(&exported)[0].1, 0);
+        assert!(f64_histogram_points(&exported, "http.server.request.duration").is_empty());
+        assert!(u64_histogram_points(&exported, "http.server.request.body.size").is_empty());
+        assert!(u64_histogram_points(&exported, "http.server.response.body.size").is_empty());
+
+        // 5. req_body_size-only on a stream -> finalized immediately at response head (while stream is still open).
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new()
+            .with_request_duration(false)
+            .with_response_body_size(false)
+            .with_active_requests(false)
+            .with_provider(provider.clone())
+            .build();
+        let (_tx, body) = Channel::<Bytes, Infallible>::new(4);
+        let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
+        let body_slot_svc = Arc::clone(&body_slot);
+        let mut svc = layer.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
+            let b = body_slot_svc.lock().unwrap().take().unwrap();
+            async move { Ok::<_, Infallible>(Response::new(b)) }
+        }));
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/req-only-stream")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("256"));
+        let res = svc.call(req).await.unwrap();
+        // Recorded immediately even before reading or dropping the open stream!
+        let exported = collect_latest_metrics(&exporter, &provider);
+        assert_eq!(u64_histogram_points(&exported, "http.server.request.body.size")[0].2, 256);
+        assert!(active_request_values(&exported).is_empty());
+        assert!(f64_histogram_points(&exported, "http.server.request.duration").is_empty());
+        assert!(u64_histogram_points(&exported, "http.server.response.body.size").is_empty());
+        drop(res);
+
+        // 6. All 4 disabled -> zero metrics of any kind.
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new()
+            .with_request_duration(false)
+            .with_request_body_size(false)
+            .with_response_body_size(false)
+            .with_active_requests(false)
+            .with_provider(provider.clone())
+            .build();
+        let mut svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"noop"))))
+        }));
+        let res = svc
+            .call(
+                Request::builder()
+                    .method("GET")
+                    .uri("/off")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = res.into_body().collect().await.unwrap();
+        let exported = collect_latest_metrics(&exporter, &provider);
+        assert!(active_request_values(&exported).is_empty());
+        assert!(f64_histogram_points(&exported, "http.server.request.duration").is_empty());
+        assert!(u64_histogram_points(&exported, "http.server.request.body.size").is_empty());
+        assert!(u64_histogram_points(&exported, "http.server.response.body.size").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_bound_instruments_multi_provider_isolation_and_eviction() {
+        use axum::body::Bytes;
+        use axum::http::{header, HeaderValue, Request, Response};
+        use http_body_util::{BodyExt, Full};
+        use std::convert::Infallible;
+        use tower::{Layer, Service};
+
+        // 1. Two distinct SdkMeterProviders on the same thread must never collide in TLS caches.
+        let (exporter1, provider1) = create_in_memory_provider();
+        let (exporter2, provider2) = create_in_memory_provider();
+        let layer1 = HttpMetricsLayerBuilder::new().with_provider(provider1.clone()).build();
+        let layer2 = HttpMetricsLayerBuilder::new().with_provider(provider2.clone()).build();
+
+        let mut app1 = Router::<()>::new()
+            .route("/shared-route", get(|| async { "aaaa" }))
+            .layer(layer1);
+        let mut app2 = Router::<()>::new()
+            .route("/shared-route", get(|| async { "bbbbbbbb" }))
+            .layer(layer2);
+
+        for _ in 0..3 {
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/shared-route")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static("iso.example.com"));
+            let res = app1.call(req).await.unwrap();
+            let _ = res.into_body().collect().await.unwrap();
+        }
+        for _ in 0..5 {
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/shared-route")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.headers_mut()
+                .insert(header::HOST, HeaderValue::from_static("iso.example.com"));
+            let res = app2.call(req).await.unwrap();
+            let _ = res.into_body().collect().await.unwrap();
+        }
+
+        let m1 = collect_latest_metrics(&exporter1, &provider1);
+        let m2 = collect_latest_metrics(&exporter2, &provider2);
+        let s1 = u64_histogram_points(&m1, "http.server.response.body.size");
+        let s2 = u64_histogram_points(&m2, "http.server.response.body.size");
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].1, 3);
+        assert_eq!(s1[0].2, 12); // 3 * 4B
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].1, 5);
+        assert_eq!(s2[0].2, 40); // 5 * 8B
+        assert_eq!(active_request_values(&m1)[0].1, 0);
+        assert_eq!(active_request_values(&m2)[0].1, 0);
+
+        // 2. Churn > 300 unique series through the 256-slot TLS BoundHistogramCache (2 hits each)
+        //    plus an oversized Host header (> MAX_CACHED_HOST_LEN), verifying zero lost observations.
+        let (exporter3, provider3) = create_in_memory_provider();
+        // Record the Host verbatim so each host is its own series (test only: real services
+        // should map it onto a bounded set).
+        let layer3 = HttpMetricsLayerBuilder::new()
+            .with_server_address_fn(|host| Some(Arc::from(host)))
+            .with_provider(provider3.clone())
+            .build();
+        let mut svc3 = layer3.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+        }));
+
+        const UNIQUE_HOSTS: usize = 320;
+        for _round in 0..2 {
+            for i in 0..UNIQUE_HOSTS {
+                let mut req = Request::builder()
+                    .method("GET")
+                    .uri("/churn")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.headers_mut().insert(
+                    header::HOST,
+                    HeaderValue::from_str(&format!("h{i}.churn.example.com")).unwrap(),
+                );
+                let res = svc3.call(req).await.unwrap();
+                let _ = res.into_body().collect().await.unwrap();
+            }
+        }
+        // Oversized Host header (> MAX_CACHED_HOST_LEN) falls back cleanly to unbound recording.
+        let oversized_host = format!("{}.example.com", "z".repeat(crate::MAX_CACHED_HOST_LEN));
+        let mut req_big = Request::builder()
+            .method("GET")
+            .uri("/churn")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req_big
+            .headers_mut()
+            .insert(header::HOST, HeaderValue::from_str(&oversized_host).unwrap());
+        let res_big = svc3.call(req_big).await.unwrap();
+        let _ = res_big.into_body().collect().await.unwrap();
+
+        let m3 = collect_latest_metrics(&exporter3, &provider3);
+        let dur3 = f64_histogram_points(&m3, "http.server.request.duration");
+        let total_count: u64 = dur3.iter().map(|(_, c, _)| *c).sum();
+        assert_eq!(total_count, (UNIQUE_HOSTS * 2 + 1) as u64);
+        assert_eq!(dur3.len(), UNIQUE_HOSTS + 1);
+        let size3 = u64_histogram_points(&m3, "http.server.response.body.size");
+        let total_bytes: u64 = size3.iter().map(|(_, _, s)| *s).sum();
+        assert_eq!(total_bytes, ((UNIQUE_HOSTS * 2 + 1) * 2) as u64);
+        assert_eq!(active_request_values(&m3)[0].1, 0);
     }
 
     #[test]
