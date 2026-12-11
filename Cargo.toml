@@ -12,6 +12,10 @@ keywords = ["axum", "opentelemetry", "metrics", "middleware", "otlp"]
 categories = ["web-programming::http-server", "development-tools::profiling"]
 exclude = [".github/*", "examples/*", "tests/*"]
 
+[features]
+default = []
+bound-instruments = ["opentelemetry/experimental_metrics_bound_instruments"]
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["matched-path"] }
@@ -23,7 +27,7 @@ pin-project-lite = "0.2"
 http-body = "1.0"
 
 [dev-dependencies]
-opentelemetry_sdk = { version = "0.33.0", features = ["rt-tokio", "testing"] }
+opentelemetry_sdk = { version = "0.33.0", features = ["rt-tokio", "testing", "experimental_metrics_bound_instruments"] }
 tokio = { version = "1.52", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 axum-test = "21.0.0"
 opentelemetry-otlp = { version = "0.33.0", features = ["tokio"] }
