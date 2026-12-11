@@ -94,17 +94,20 @@ The following metrics are exported following OpenTelemetry semantic conventions:
 - The number of active HTTP requests
 - Labels: `http.request.method`, `url.scheme`
 
-**http.server.request.duration** (Histogram) 
-- The HTTP request latencies in seconds
-- Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`
+**http.server.request.duration** (Histogram)
+- The HTTP request latencies in seconds, measured until the response body finishes streaming
+- Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`, `url.scheme`
+- When the inner service returns `Err` (no response sent), `http.response.status_code` is
+  omitted and `error.type` is set to the error's type name
 
 **http.server.request.body.size** (Histogram)
-- The HTTP request sizes in bytes  
-- Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`
+- The HTTP request sizes in bytes: `Content-Length` when present, otherwise the bytes the
+  handler actually read (e.g. chunked uploads)
+- Labels: same as `http.server.request.duration`
 
 **http.server.response.body.size** (Histogram)
-- The HTTP response sizes in bytes
-- Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`
+- The HTTP response sizes in bytes actually sent
+- Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`, `url.scheme`
 
 ### `server.address`
 
