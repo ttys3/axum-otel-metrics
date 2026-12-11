@@ -673,3 +673,122 @@ async fn e2e_otlp_http_exporter_protobuf_to_local_collector_with_graceful_shutdo
     assert!(!active_values.is_empty());
     assert!(active_values.iter().all(|&v| v == 0));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_tcp_selective_metrics_and_concurrent_streams() {
+    let (exporter, provider) = create_in_memory_provider();
+    let metrics = HttpMetricsLayerBuilder::new()
+        .with_request_body_size(false)
+        .with_provider(provider.clone())
+        .build();
+
+    let app = Router::new()
+        .route(
+            "/stream",
+            get(|| async {
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    for chunk in [
+                        Bytes::from_static(b"alpha-"),
+                        Bytes::from_static(b"beta-"),
+                        Bytes::from_static(b"gamma"),
+                    ] {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        let _ = tx.send(Ok(chunk)).await;
+                    }
+                });
+                Body::from_stream(ReceiverStream::new(rx))
+            }),
+        )
+        .route("/echo", post(|body: Bytes| async move { body }))
+        .layer(metrics);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    // Launch 8 concurrent TCP clients: each runs a streamed GET and a POST with Content-Length.
+    let mut clients = Vec::with_capacity(8);
+    for idx in 0..8usize {
+        clients.push(tokio::spawn(async move {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let mut reader = BufReader::new(stream);
+
+            let get_req = format!("GET /stream HTTP/1.1\r\nHost: tenant-{}.test.local\r\n\r\n", idx % 2);
+            let (status, _, body) = send_http1_request(&mut reader, get_req.as_bytes()).await;
+            assert_eq!(status, 200);
+            assert_eq!(body, b"alpha-beta-gamma");
+
+            let post_req = format!(
+                "POST /echo HTTP/1.1\r\nHost: tenant-{}.test.local\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-world",
+                idx % 2
+            );
+            let (status, _, echo_body) = send_http1_request(&mut reader, post_req.as_bytes()).await;
+            assert_eq!(status, 200);
+            assert_eq!(echo_body, b"hello-world");
+        }));
+    }
+
+    for c in clients {
+        c.await.unwrap();
+    }
+
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap();
+
+    let exported = collect_latest_metrics(&exporter, &provider);
+
+    // Every active_requests series must return to 0 after all concurrent streams finish.
+    let active = active_request_values(&exported);
+    assert!(!active.is_empty());
+    for (attrs, val) in &active {
+        assert_eq!(*val, 0, "active_requests leaked for {attrs:?}");
+    }
+
+    // Request body size was disabled -> must emit zero data points.
+    assert!(
+        u64_histogram_points(&exported, "http.server.request.body.size").is_empty(),
+        "http.server.request.body.size must not be recorded when disabled"
+    );
+
+    // Duration and response body size must cover all 16 requests (8 streamed + 8 echo).
+    let dur_pts = f64_histogram_points(&exported, "http.server.request.duration");
+    let stream_dur_count: u64 = dur_pts
+        .iter()
+        .filter(|(a, _, _)| has_attr(a, "http.route", Value::from("/stream")))
+        .map(|(_, c, _)| *c)
+        .sum();
+    let stream_dur_sum: f64 = dur_pts
+        .iter()
+        .filter(|(a, _, _)| has_attr(a, "http.route", Value::from("/stream")))
+        .map(|(_, _, s)| *s)
+        .sum();
+    assert_eq!(stream_dur_count, 8);
+    assert!(
+        stream_dur_sum >= 8.0 * 0.035,
+        "expected cumulative /stream duration >= 0.28s across 8 streams, got {stream_dur_sum:.4}s"
+    );
+
+    let res_size_pts = u64_histogram_points(&exported, "http.server.response.body.size");
+    let stream_bytes: u64 = res_size_pts
+        .iter()
+        .filter(|(a, _, _)| has_attr(a, "http.route", Value::from("/stream")))
+        .map(|(_, _, s)| *s)
+        .sum();
+    let echo_bytes: u64 = res_size_pts
+        .iter()
+        .filter(|(a, _, _)| has_attr(a, "http.route", Value::from("/echo")))
+        .map(|(_, _, s)| *s)
+        .sum();
+    assert_eq!(stream_bytes, 8 * 16); // "alpha-beta-gamma" = 16B
+    assert_eq!(echo_bytes, 8 * 11); // "hello-world" = 11B
+}
