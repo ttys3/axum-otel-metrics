@@ -109,6 +109,7 @@ name = "axum-otel-metrics"
 version = "0.14.1"
 dependencies = [
  "axum",
+ "bytes",
  "http-body",
  "opentelemetry",
  "opentelemetry-semantic-conventions",
