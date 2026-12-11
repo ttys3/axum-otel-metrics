@@ -106,6 +106,32 @@ The following metrics are exported following OpenTelemetry semantic conventions:
 - The HTTP response sizes in bytes
 - Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`
 
+## Performance Tuning
+
+### Selective Metric Toggles
+
+All four instruments are enabled by default. For latency-critical services that only need a subset (for example, `http.server.request.duration` only), disable unneeded instruments on `HttpMetricsLayerBuilder` to skip their header lookups, `Instant::now()`, frame byte counting, and SDK calls:
+
+```rust
+let metrics = HttpMetricsLayerBuilder::new()
+    .with_request_body_size(false)
+    .with_response_body_size(false)
+    .with_active_requests(false)
+    .build();
+```
+
+### Opt-in `bound-instruments` Feature (OpenTelemetry 0.33+)
+
+Enable the `bound-instruments` feature to pre-bind `BoundUpDownCounter` and thread-local `BoundHistogram` handles per metric series, bypassing OpenTelemetry SDK attribute hashing and map lookups on hot paths.
+
+> **Important:** Because `opentelemetry` 0.33 gates bound instruments behind an experimental Cargo feature, you **must** also enable `experimental_metrics_bound_instruments` on `opentelemetry_sdk` in your application's `Cargo.toml` (otherwise the SDK falls back to a no-op bound instrument):
+
+```toml
+[dependencies]
+axum-otel-metrics = { version = "0.14", features = ["bound-instruments"] }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "experimental_metrics_bound_instruments"] }
+```
+
 ## OpenTelemetry Rust Status and Releases
 
 https://opentelemetry.io/docs/languages/rust/#status-and-releases
