@@ -185,8 +185,11 @@ async fn send_http1_request(reader: &mut BufReader<TcpStream>, raw_request: &[u8
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_tcp_sse_chunked_nested_route_layer_and_keepalive() {
     let (exporter, provider) = create_in_memory_provider();
+    // Allow-list `api.test.local`; any other Host (e.g. `stream.test.local`) records "unknown".
+    let api_host: Arc<str> = Arc::from("api.test.local");
     let metrics = HttpMetricsLayerBuilder::new()
         .with_skipper(PathSkipper::new(|p| p == "/healthz"))
+        .with_server_address_fn(move |h| (*h == *api_host).then(|| Arc::clone(&api_host)))
         .with_provider(provider.clone())
         .build();
 
@@ -329,6 +332,10 @@ async fn e2e_tcp_sse_chunked_nested_route_layer_and_keepalive() {
         .expect("missing /sse response.body.size");
     assert_eq!(sse_size.1, 1);
     assert_eq!(sse_size.2, sse_body.len() as u64);
+    assert!(
+        has_attr(&sse_size.0, "server.address", Value::from("unknown")),
+        "Host outside the allow-list must not become a server.address value"
+    );
 
     // Verify /chunked records exact payload bytes (27B), not chunked transfer framing overhead.
     let chunked_size = res_size_pts
