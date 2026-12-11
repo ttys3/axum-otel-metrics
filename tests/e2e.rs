@@ -280,6 +280,14 @@ async fn e2e_tcp_sse_chunked_nested_route_layer_and_keepalive() {
     assert_eq!(headers["content-length"], "24");
     assert_eq!(echo_body, post_payload);
 
+    // 3b. Chunked POST /v1/echo without Content-Length (plain http, so its own series):
+    //     request.body.size must count the 18 payload bytes, not record 0.
+    let chunked_post = b"POST /v1/echo HTTP/1.1\r\nHost: api.test.local\r\nTransfer-Encoding: chunked\r\n\r\n\
+a\r\nchunked-up\r\n8\r\n|load-18\r\n0\r\n\r\n";
+    let (status, _, echo_body) = send_http1_request(&mut reader, chunked_post).await;
+    assert_eq!(status, 200);
+    assert_eq!(echo_body, b"chunked-up|load-18");
+
     // 4. Route configured via Router::route_layer
     let (status, headers, layered_body) =
         send_http1_request(&mut reader, b"GET /route-layered HTTP/1.1\r\nHost: api.test.local\r\n\r\n").await;
@@ -348,7 +356,9 @@ async fn e2e_tcp_sse_chunked_nested_route_layer_and_keepalive() {
     // Verify nested POST /v1/echo attributes and request/response body sizes.
     let echo_req_size = req_size_pts
         .iter()
-        .find(|(a, _, _)| has_attr(a, "http.route", Value::from("/v1/echo")))
+        .find(|(a, _, _)| {
+            has_attr(a, "http.route", Value::from("/v1/echo")) && has_attr(a, "url.scheme", Value::from("https"))
+        })
         .expect("missing /v1/echo request.body.size");
     assert!(has_attr(&echo_req_size.0, "http.request.method", Value::from("POST")));
     assert!(has_attr(&echo_req_size.0, "url.scheme", Value::from("https")));
@@ -357,9 +367,20 @@ async fn e2e_tcp_sse_chunked_nested_route_layer_and_keepalive() {
     assert_eq!(echo_req_size.1, 1);
     assert_eq!(echo_req_size.2, 24);
 
+    let chunked_req_size = req_size_pts
+        .iter()
+        .find(|(a, _, _)| {
+            has_attr(a, "http.route", Value::from("/v1/echo")) && has_attr(a, "url.scheme", Value::from("http"))
+        })
+        .expect("missing chunked /v1/echo request.body.size");
+    assert_eq!(chunked_req_size.1, 1);
+    assert_eq!(chunked_req_size.2, 18, "chunked request body bytes must be counted");
+
     let echo_res_size = res_size_pts
         .iter()
-        .find(|(a, _, _)| has_attr(a, "http.route", Value::from("/v1/echo")))
+        .find(|(a, _, _)| {
+            has_attr(a, "http.route", Value::from("/v1/echo")) && has_attr(a, "url.scheme", Value::from("https"))
+        })
         .expect("missing /v1/echo response.body.size");
     assert_eq!(echo_res_size.1, 1);
     assert_eq!(echo_res_size.2, 24);
