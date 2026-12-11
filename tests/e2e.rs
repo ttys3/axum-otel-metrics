@@ -356,9 +356,7 @@ a\r\nchunked-up\r\n8\r\n|load-18\r\n0\r\n\r\n";
     // Verify nested POST /v1/echo attributes and request/response body sizes.
     let echo_req_size = req_size_pts
         .iter()
-        .find(|(a, _, _)| {
-            has_attr(a, "http.route", Value::from("/v1/echo")) && has_attr(a, "url.scheme", Value::from("https"))
-        })
+        .find(|(a, _, _)| has_attr(a, "http.route", Value::from("/v1/echo")) && has_attr(a, "url.scheme", Value::from("https")))
         .expect("missing /v1/echo request.body.size");
     assert!(has_attr(&echo_req_size.0, "http.request.method", Value::from("POST")));
     assert!(has_attr(&echo_req_size.0, "url.scheme", Value::from("https")));
@@ -369,18 +367,14 @@ a\r\nchunked-up\r\n8\r\n|load-18\r\n0\r\n\r\n";
 
     let chunked_req_size = req_size_pts
         .iter()
-        .find(|(a, _, _)| {
-            has_attr(a, "http.route", Value::from("/v1/echo")) && has_attr(a, "url.scheme", Value::from("http"))
-        })
+        .find(|(a, _, _)| has_attr(a, "http.route", Value::from("/v1/echo")) && has_attr(a, "url.scheme", Value::from("http")))
         .expect("missing chunked /v1/echo request.body.size");
     assert_eq!(chunked_req_size.1, 1);
     assert_eq!(chunked_req_size.2, 18, "chunked request body bytes must be counted");
 
     let echo_res_size = res_size_pts
         .iter()
-        .find(|(a, _, _)| {
-            has_attr(a, "http.route", Value::from("/v1/echo")) && has_attr(a, "url.scheme", Value::from("https"))
-        })
+        .find(|(a, _, _)| has_attr(a, "http.route", Value::from("/v1/echo")) && has_attr(a, "url.scheme", Value::from("https")))
         .expect("missing /v1/echo response.body.size");
     assert_eq!(echo_res_size.1, 1);
     assert_eq!(echo_res_size.2, 24);

@@ -356,10 +356,7 @@ fn request_host<B>(req: &Request<B>) -> Option<&str> {
         Some(host) => host,
         None => strip_port(req.headers().get(http::header::HOST)?.to_str().ok()?),
     };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     if host.is_empty() {
         None
     } else {
@@ -1712,17 +1709,23 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let full_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"payload-full"))))
-        }));
-        let empty_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
-            let mut res = Response::new(Empty::<Bytes>::new());
-            *res.status_mut() = StatusCode::NO_CONTENT;
-            Ok::<_, Infallible>(res)
-        }));
-        let pending_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
-            std::future::pending::<Result<Response<Empty<Bytes>>, Infallible>>().await
-        }));
+        let full_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"payload-full"))))
+            },
+        ));
+        let empty_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                let mut res = Response::new(Empty::<Bytes>::new());
+                *res.status_mut() = StatusCode::NO_CONTENT;
+                Ok::<_, Infallible>(res)
+            },
+        ));
+        let pending_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                std::future::pending::<Result<Response<Empty<Bytes>>, Infallible>>().await
+            },
+        ));
 
         let skip_router = Router::<()>::new()
             .route("/healthz", get(|| async { "ok" }))
@@ -1772,10 +1775,12 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, Infallible>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<crate::RequestBody<axum::body::Body>>| {
-                    let b = body_slot_svc.lock().unwrap().take().unwrap();
-                    async move { Ok::<_, Infallible>(Response::new(b)) }
-                }));
+                let mut svc = layer_c.layer(tower::service_fn(
+                    move |_req: Request<crate::RequestBody<axum::body::Body>>| {
+                        let b = body_slot_svc.lock().unwrap().take().unwrap();
+                        async move { Ok::<_, Infallible>(Response::new(b)) }
+                    },
+                ));
                 let mut req = Request::builder()
                     .method("GET")
                     .uri(route)
@@ -1799,10 +1804,12 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, Infallible>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<crate::RequestBody<axum::body::Body>>| {
-                    let b = body_slot_svc.lock().unwrap().take().unwrap();
-                    async move { Ok::<_, Infallible>(Response::new(b)) }
-                }));
+                let mut svc = layer_c.layer(tower::service_fn(
+                    move |_req: Request<crate::RequestBody<axum::body::Body>>| {
+                        let b = body_slot_svc.lock().unwrap().take().unwrap();
+                        async move { Ok::<_, Infallible>(Response::new(b)) }
+                    },
+                ));
                 let req = Request::builder()
                     .method("GET")
                     .uri(route)
@@ -1833,10 +1840,12 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, std::io::Error>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<crate::RequestBody<axum::body::Body>>| {
-                    let b = body_slot_svc.lock().unwrap().take().unwrap();
-                    async move { Ok::<_, Infallible>(Response::new(b)) }
-                }));
+                let mut svc = layer_c.layer(tower::service_fn(
+                    move |_req: Request<crate::RequestBody<axum::body::Body>>| {
+                        let b = body_slot_svc.lock().unwrap().take().unwrap();
+                        async move { Ok::<_, Infallible>(Response::new(b)) }
+                    },
+                ));
                 let req = Request::builder()
                     .method("GET")
                     .uri(route)
@@ -1942,16 +1951,24 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let mut full_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
-        }));
-        let mut stream_svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
-            Ok::<_, Infallible>(Response::new(FourChunkBody(4)))
-        }));
+        let mut full_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
+            },
+        ));
+        let mut stream_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                Ok::<_, Infallible>(Response::new(FourChunkBody(4)))
+            },
+        ));
 
         // Warm up caches and OTel series lookup tables.
         for _ in 0..100 {
-            let mut req = Request::builder().method("GET").uri("/test").body(axum::body::Body::empty()).unwrap();
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/test")
+                .body(axum::body::Body::empty())
+                .unwrap();
             req.headers_mut()
                 .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
             let res = full_svc.call(req).await.unwrap();
@@ -1960,7 +1977,11 @@ mod tests {
 
         let t0 = Instant::now();
         for _ in 0..ITERS {
-            let mut req = Request::builder().method("GET").uri("/test").body(axum::body::Body::empty()).unwrap();
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/test")
+                .body(axum::body::Body::empty())
+                .unwrap();
             req.headers_mut()
                 .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
             let res = full_svc.call(req).await.unwrap();
@@ -1970,7 +1991,11 @@ mod tests {
 
         let t1 = Instant::now();
         for _ in 0..ITERS {
-            let mut req = Request::builder().method("GET").uri("/stream").body(axum::body::Body::empty()).unwrap();
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/stream")
+                .body(axum::body::Body::empty())
+                .unwrap();
             req.headers_mut()
                 .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
             let res = stream_svc.call(req).await.unwrap();
@@ -2169,8 +2194,14 @@ mod tests {
         };
 
         // Host header: port stripped, IPv6 brackets removed.
-        assert_eq!(request_host(&with_host("/", Some(b"api.example.com"))), Some("api.example.com"));
-        assert_eq!(request_host(&with_host("/", Some(b"api.example.com:8080"))), Some("api.example.com"));
+        assert_eq!(
+            request_host(&with_host("/", Some(b"api.example.com"))),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            request_host(&with_host("/", Some(b"api.example.com:8080"))),
+            Some("api.example.com")
+        );
         assert_eq!(request_host(&with_host("/", Some(b"10.1.2.80:443"))), Some("10.1.2.80"));
         assert_eq!(request_host(&with_host("/", Some(b"[::1]:8080"))), Some("::1"));
         assert_eq!(request_host(&with_host("/", Some(b"[::1]"))), Some("::1"));
@@ -2188,7 +2219,10 @@ mod tests {
             request_host(&with_host("https://h2.example.com:8443/x", Some(b"other.example.com"))),
             Some("h2.example.com")
         );
-        assert_eq!(request_host(&with_host("http://[2001:db8::1]:80/x", None)), Some("2001:db8::1"));
+        assert_eq!(
+            request_host(&with_host("http://[2001:db8::1]:80/x", None)),
+            Some("2001:db8::1")
+        );
     }
 
     #[test]
@@ -2212,7 +2246,10 @@ mod tests {
             h.eq_ignore_ascii_case(&allowed_fn).then(|| Arc::clone(&allowed_fn))
         }));
         let resolved = mapped.resolve(&req).unwrap();
-        assert!(Arc::ptr_eq(&resolved, &allowed), "allow-list hit must reuse the pre-built Arc");
+        assert!(
+            Arc::ptr_eq(&resolved, &allowed),
+            "allow-list hit must reuse the pre-built Arc"
+        );
 
         req.headers_mut()
             .insert(header::HOST, HeaderValue::from_static("attacker-random-1234.example"));
@@ -2462,12 +2499,20 @@ mod tests {
         //    `error.type` (no status code, no response body size).
         let (exporter_err, provider_err) = create_in_memory_provider();
         let layer_err = HttpMetricsLayerBuilder::new().with_provider(provider_err.clone()).build();
-        let mut err_svc = layer_err.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| async {
-            Err::<Response<axum::body::Body>, &'static str>("inner failure")
-        }));
+        let mut err_svc = layer_err.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                Err::<Response<axum::body::Body>, &'static str>("inner failure")
+            },
+        ));
 
         let err = err_svc
-            .call(Request::builder().method("GET").uri("/fail").body(axum::body::Body::empty()).unwrap())
+            .call(
+                Request::builder()
+                    .method("GET")
+                    .uri("/fail")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap_err();
         assert_eq!(err, "inner failure");
