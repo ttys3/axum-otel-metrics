@@ -15,6 +15,7 @@ exclude = [".github/*", "examples/*", "tests/*"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["matched-path"] }
+bytes = { version = "1", default-features = false }
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics"] }
 opentelemetry-semantic-conventions = { version = "0.33", features = ["semconv_experimental"] }
 tower = { version = "0.5", default-features = false }
@@ -23,7 +24,12 @@ http-body = "1.0"
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.0", features = ["rt-tokio", "testing"] }
-tokio = { version = "1.52", features = ["macros"] }
+tokio = { version = "1.52", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 axum-test = "21.0.0"
 opentelemetry-otlp = { version = "0.33.0", features = ["tokio"] }
+opentelemetry-proto = { version = "0.33.0", default-features = false, features = ["gen-tonic-messages", "metrics"] }
+prost = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
 tower = { version = "0.5", features = ["util"] }
+http-body-util = { version = "0.1", features = ["channel"] }
+tokio-stream = "0.1"
