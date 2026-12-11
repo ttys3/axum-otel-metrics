@@ -51,6 +51,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::Poll::Ready;
 use std::task::{ready, Context, Poll};
@@ -59,7 +60,7 @@ use std::time::Instant;
 use opentelemetry::metrics::{Histogram, UpDownCounter};
 use opentelemetry::{global, KeyValue, Value};
 use opentelemetry_semantic_conventions::attribute::{
-    HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, HTTP_ROUTE, SERVER_ADDRESS, URL_SCHEME,
+    ERROR_TYPE, HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, HTTP_ROUTE, SERVER_ADDRESS, URL_SCHEME,
 };
 use opentelemetry_semantic_conventions::metric::{
     HTTP_SERVER_ACTIVE_REQUESTS, HTTP_SERVER_REQUEST_BODY_SIZE, HTTP_SERVER_REQUEST_DURATION, HTTP_SERVER_RESPONSE_BODY_SIZE,
@@ -94,6 +95,9 @@ pub struct MetricState {
     /// Whether the service terminates TLS directly.
     /// Used to determine the `url.scheme` attribute when no forwarded headers are present.
     is_tls: bool,
+
+    /// Source of the `server.address` label value.
+    server_address: ServerAddressSource,
 
     /// Pre-built `(http.request.method, url.scheme)` label pairs for `http.server.active_requests`,
     /// indexed by `[MethodLabel as usize][SchemeLabel as usize]`.
@@ -287,45 +291,6 @@ impl RouteCache {
     }
 }
 
-const HOST_CACHE_SLOTS: usize = 4;
-const MAX_CACHED_HOST_LEN: usize = 253;
-
-struct HostCache {
-    slots: [Option<Arc<str>>; HOST_CACHE_SLOTS],
-}
-
-impl HostCache {
-    const fn new() -> Self {
-        Self {
-            slots: [const { None }; HOST_CACHE_SLOTS],
-        }
-    }
-
-    #[inline]
-    fn intern(&mut self, s: &str) -> Arc<str> {
-        if let Some(first) = &self.slots[0] {
-            if first.as_ref() == s {
-                return Arc::clone(first);
-            }
-        }
-        for i in 1..HOST_CACHE_SLOTS {
-            if let Some(slot) = &self.slots[i] {
-                if slot.as_ref() == s {
-                    let arc = Arc::clone(slot);
-                    self.slots.swap(0, i);
-                    return arc;
-                }
-            }
-        }
-        let arc: Arc<str> = Arc::from(s);
-        for i in (1..HOST_CACHE_SLOTS).rev() {
-            self.slots[i] = self.slots[i - 1].take();
-        }
-        self.slots[0] = Some(Arc::clone(&arc));
-        arc
-    }
-}
-
 #[inline]
 fn hash_str(s: &str) -> usize {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -338,7 +303,6 @@ fn hash_str(s: &str) -> usize {
 
 thread_local! {
     static ROUTE_CACHE: RefCell<RouteCache> = const { RefCell::new(RouteCache::new()) };
-    static HOST_CACHE: RefCell<HostCache> = const { RefCell::new(HostCache::new()) };
 }
 
 #[inline]
@@ -353,16 +317,66 @@ fn intern_route(matched_path: Option<&str>) -> Option<Arc<str>> {
     Some(ROUTE_CACHE.with(|cache| cache.borrow_mut().intern(s)))
 }
 
+/// Callback that maps a request's host identifier to the `server.address` label value.
+///
+/// See [`HttpMetricsLayerBuilder::with_server_address_fn`].
+type ServerAddressFn = Arc<dyn Fn(&str) -> Option<Arc<str>> + Send + Sync>;
+
+/// Where the `server.address` label value comes from.
+#[derive(Clone, Default)]
+enum ServerAddressSource {
+    /// Always `"unknown"`: the client-controlled `Host` header is not trusted by default.
+    #[default]
+    Unknown,
+    /// A configured server name, the semconv "primary server name of the matched virtual host".
+    Fixed(Arc<str>),
+    /// The request's host identifier passed through a user allow-list / normalizer.
+    Mapped(ServerAddressFn),
+}
+
+impl ServerAddressSource {
+    #[inline]
+    fn resolve<B>(&self, req: &Request<B>) -> Option<Arc<str>> {
+        match self {
+            Self::Unknown => None,
+            Self::Fixed(name) => Some(Arc::clone(name)),
+            Self::Mapped(f) => request_host(req).and_then(|host| f(host)),
+        }
+    }
+}
+
+/// Returns the host identifier of the request without port, following the semconv order for
+/// `server.address`: the request target authority (absolute-form, or the HTTP/2 `:authority`
+/// pseudo-header, which hyper places in the URI), then the `Host` header.
+///
+/// IPv6 literals are returned without brackets (`[::1]:8080` -> `::1`).
 #[inline]
-fn intern_host(headers: &http::HeaderMap) -> Option<Arc<str>> {
-    let s = headers.get(http::header::HOST)?.to_str().ok()?;
-    if s == "unknown" {
-        return None;
+fn request_host<B>(req: &Request<B>) -> Option<&str> {
+    let host = match req.uri().host() {
+        Some(host) => host,
+        None => strip_port(req.headers().get(http::header::HOST)?.to_str().ok()?),
+    };
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
     }
-    if s.len() > MAX_CACHED_HOST_LEN {
-        return Some(Arc::from(s));
+}
+
+/// Strips an optional `:port` suffix from a `Host` header value, keeping IPv6 brackets.
+#[inline]
+fn strip_port(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        return match authority.find(']') {
+            Some(end) => &authority[..=end],
+            None => authority,
+        };
     }
-    Some(HOST_CACHE.with(|cache| cache.borrow_mut().intern(s)))
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
 }
 
 #[inline]
@@ -449,6 +463,7 @@ impl Default for PathSkipper {
 pub struct HttpMetricsLayerBuilder {
     skipper: PathSkipper,
     is_tls: bool,
+    server_address: ServerAddressSource,
     duration_buckets: Option<Vec<f64>>,
     size_buckets: Option<Vec<f64>>,
     provider: Option<Arc<dyn opentelemetry::metrics::MeterProvider + Send + Sync>>,
@@ -481,6 +496,47 @@ impl HttpMetricsLayerBuilder {
     /// When `true`, `url.scheme` is always `"https"`, skipping forwarded header detection.
     pub fn with_tls(mut self, is_tls: bool) -> Self {
         self.is_tls = is_tls;
+        self
+    }
+
+    /// Report `name` as `server.address` for every request.
+    ///
+    /// This is the OTel semconv "primary server name of the matched virtual host" and the
+    /// recommended setting for a service that serves a single host name.
+    ///
+    /// By default `server.address` is `"unknown"`: the `Host` header is chosen by the client,
+    /// so recording it verbatim would let any client create an unbounded number of time series.
+    pub fn with_server_address(mut self, name: impl Into<String>) -> Self {
+        self.server_address = ServerAddressSource::Fixed(Arc::from(name.into()));
+        self
+    }
+
+    /// Derive `server.address` from the request's host identifier through `f`.
+    ///
+    /// `f` receives the host without port, taken from the request target authority
+    /// (absolute-form, or the HTTP/2 `:authority`) or else the `Host` header; IPv6 literals
+    /// come without brackets. Return the label value to record, or `None` to record `"unknown"`.
+    ///
+    /// The host is client-controlled, so `f` should map it onto a bounded set of values,
+    /// for example an allow-list. Returning a clone of a pre-built [`Arc<str>`] avoids a
+    /// per-request allocation:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use axum_otel_metrics::HttpMetricsLayerBuilder;
+    ///
+    /// let allowed: Vec<Arc<str>> = vec![Arc::from("api.example.com"), Arc::from("www.example.com")];
+    /// let metrics = HttpMetricsLayerBuilder::new()
+    ///     .with_server_address_fn(move |host| {
+    ///         allowed.iter().find(|a| a.eq_ignore_ascii_case(host)).cloned()
+    ///     })
+    ///     .build();
+    /// ```
+    pub fn with_server_address_fn<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> Option<Arc<str>> + Send + Sync + 'static,
+    {
+        self.server_address = ServerAddressSource::Mapped(Arc::new(f));
         self
     }
 
@@ -546,6 +602,7 @@ impl HttpMetricsLayerBuilder {
             },
             skipper: self.skipper,
             is_tls: self.is_tls,
+            server_address: self.server_address,
             active_attrs: build_active_attrs(),
         };
 
@@ -589,23 +646,32 @@ struct InFlightRequest {
     start: Instant,
     path: Option<Arc<str>>,
     host: Option<Arc<str>>,
-    req_body_size: u64,
+    req_body_size: RequestBodySize,
 }
 
-struct BodyMetrics {
-    guard: ActiveRequestGuard,
-    start: Instant,
-    path: Option<Arc<str>>,
-    host: Option<Arc<str>>,
-    req_body_size: u64,
-    res_body_size: u64,
-    status: u16,
+/// How `http.server.request.body.size` is obtained for one request.
+enum RequestBodySize {
+    /// From `Content-Length`, or 0 for a body that is already at end of stream.
+    Known(u64),
+    /// No `Content-Length`: bytes actually read through [`RequestBody`] so far.
+    Counted(Arc<AtomicU64>),
 }
 
-impl BodyMetrics {
-    #[inline(never)]
-    fn record(&mut self) {
-        let latency = self.start.elapsed().as_secs_f64();
+impl RequestBodySize {
+    #[inline]
+    fn get(&self) -> u64 {
+        match self {
+            Self::Known(n) => *n,
+            Self::Counted(counter) => counter.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl InFlightRequest {
+    /// Takes the `http.route` and `server.address` label values, leaving `None` behind
+    /// so a request can never be recorded twice with the interned values.
+    #[inline]
+    fn take_route_and_host(&mut self) -> (Value, Value) {
         let route_val = match self.path.take() {
             Some(p) => Value::from(p),
             None => Value::from(""),
@@ -614,11 +680,53 @@ impl BodyMetrics {
             Some(h) => Value::from(h),
             None => Value::from("unknown"),
         };
+        (route_val, host_val)
+    }
+
+    /// Records a request whose inner service returned `Err` before producing a response.
+    ///
+    /// Per the OTel HTTP semantic conventions, `http.response.status_code` is omitted because
+    /// no response was sent, and `error.type` carries the error's type name. Only
+    /// `http.server.request.duration` and `http.server.request.body.size` are recorded:
+    /// there is no response body to measure.
+    #[inline(never)]
+    fn record_error(mut self, error_type: &'static str) {
+        let latency = self.start.elapsed().as_secs_f64();
+        let (route_val, host_val) = self.take_route_and_host();
+
+        // Keys sorted lexicographically, see `BodyMetrics::record`.
+        let labels = [
+            KeyValue::new(ERROR_TYPE, error_type),
+            KeyValue::new(HTTP_REQUEST_METHOD, self.guard.method.as_str()),
+            KeyValue::new(HTTP_ROUTE, route_val),
+            KeyValue::new(SERVER_ADDRESS, host_val),
+            KeyValue::new(URL_SCHEME, self.guard.scheme.as_str()),
+        ];
+
+        let metric = &self.guard.state.metric;
+        metric.req_body_size.record(self.req_body_size.get(), &labels);
+        metric.req_duration.record(latency, &labels);
+        // `self.guard` drops here, decrementing `req_active` by -1.
+    }
+}
+
+struct BodyMetrics {
+    req: InFlightRequest,
+    res_body_size: u64,
+    status: u16,
+}
+
+impl BodyMetrics {
+    #[inline(never)]
+    fn record(&mut self) {
+        let req = &mut self.req;
+        let latency = req.start.elapsed().as_secs_f64();
+        let (route_val, host_val) = req.take_route_and_host();
 
         // Keep keys sorted lexicographically so opentelemetry_sdk's ValueMap
         // stores a single entry per series instead of duplicating unsorted + sorted keys.
         let labels = [
-            KeyValue::new(HTTP_REQUEST_METHOD, self.guard.method.as_str()),
+            KeyValue::new(HTTP_REQUEST_METHOD, req.guard.method.as_str()),
             KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(self.status)),
             KeyValue::new(HTTP_ROUTE, route_val),
             // server.address: Name of the local HTTP server that received the request.
@@ -628,11 +736,11 @@ impl BodyMetrics {
             // 2. Host identifier of the request target if it's sent in absolute-form.
             // 3. Host identifier of the Host header
             KeyValue::new(SERVER_ADDRESS, host_val),
-            KeyValue::new(URL_SCHEME, self.guard.scheme.as_str()),
+            KeyValue::new(URL_SCHEME, req.guard.scheme.as_str()),
         ];
 
-        let metric = &self.guard.state.metric;
-        metric.req_body_size.record(self.req_body_size, &labels);
+        let metric = &req.guard.state.metric;
+        metric.req_body_size.record(req.req_body_size.get(), &labels);
         metric.res_body_size.record(self.res_body_size, &labels);
         metric.req_duration.record(latency, &labels);
     }
@@ -642,7 +750,7 @@ impl Drop for BodyMetrics {
     #[inline]
     fn drop(&mut self) {
         self.record();
-        // `self.guard` drops right after `drop` returns, decrementing `req_active` by -1.
+        // `self.req.guard` drops right after `drop` returns, decrementing `req_active` by -1.
     }
 }
 
@@ -729,9 +837,66 @@ impl<B: HttpBody> HttpBody for ResponseBody<B> {
     }
 }
 
-impl<S, R, ResBody> Service<Request<R>> for HttpMetrics<S>
+pin_project! {
+    /// Request body wrapper for [`HttpMetrics`] that counts the request bytes read by the
+    /// inner service when the request carries no `Content-Length` (e.g. chunked uploads).
+    ///
+    /// The inner service receives `Request<RequestBody<B>>`. axum's `Route`, tonic and
+    /// tower-http services are generic over the request body type and accept it as is.
+    pub struct RequestBody<B> {
+        #[pin]
+        inner: B,
+        counter: Option<Arc<AtomicU64>>,
+    }
+}
+
+impl<B> RequestBody<B> {
+    /// Consumes the wrapper and returns the inner body; bytes read afterwards are not counted.
+    pub fn into_inner(self) -> B {
+        self.inner
+    }
+}
+
+impl<B: fmt::Debug> fmt::Debug for RequestBody<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestBody")
+            .field("inner", &self.inner)
+            .field("counted", &self.counter.is_some())
+            .finish()
+    }
+}
+
+impl<B: HttpBody> HttpBody for RequestBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    #[inline]
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let poll = ready!(this.inner.poll_frame(cx));
+        if let (Some(counter), Some(Ok(frame))) = (this.counter.as_ref(), &poll) {
+            if let Some(data) = frame.data_ref() {
+                counter.fetch_add(data.remaining() as u64, Ordering::Relaxed);
+            }
+        }
+        Ready(poll)
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for HttpMetrics<S>
 where
-    S: Service<Request<R>, Response = Response<ResBody>>,
+    S: Service<Request<RequestBody<ReqBody>>, Response = Response<ResBody>>,
+    ReqBody: HttpBody,
     ResBody: HttpBody,
 {
     type Response = Response<ResponseBody<ResBody>>;
@@ -742,11 +907,11 @@ where
         self.service.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<R>) -> Self::Future {
+    fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
         let matched_path = req.extensions().get::<MatchedPath>().map(MatchedPath::as_str);
         if (self.state.skipper.skip)(matched_path.unwrap_or("")) {
             return ResponseFuture {
-                inner: self.service.call(req),
+                inner: self.service.call(req.map(|inner| RequestBody { inner, counter: None })),
                 inflight: None,
             };
         }
@@ -754,11 +919,20 @@ where
         let scheme = detect_scheme(self.state.is_tls, req.headers());
         let method = MethodLabel::from_http(req.method());
         let path = intern_route(matched_path);
-        let host = intern_host(req.headers());
-        let req_body_size = compute_request_body_size(&req);
+        let host = self.state.server_address.resolve(&req);
+        // `Content-Length` is free to read and exact (hyper rejects bodies that disagree with it).
+        // Only without it is the body wrapped with a shared counter, e.g. chunked uploads.
+        let (req_body_size, counter) = match content_length(&req) {
+            Some(len) => (RequestBodySize::Known(len), None),
+            None if req.body().is_end_stream() => (RequestBodySize::Known(0), None),
+            None => {
+                let counter = Arc::new(AtomicU64::new(0));
+                (RequestBodySize::Counted(Arc::clone(&counter)), Some(counter))
+            }
+        };
         let start = Instant::now();
 
-        let inner = self.service.call(req);
+        let inner = self.service.call(req.map(|inner| RequestBody { inner, counter }));
 
         // ref https://github.com/open-telemetry/semantic-conventions/blob/main/docs/http/http-metrics.md#metric-httpserveractive_requests
         // http.request.method and url.scheme is required
@@ -787,12 +961,13 @@ where
 }
 
 #[inline]
-fn compute_request_body_size<T>(req: &Request<T>) -> u64 {
+fn content_length<T>(req: &Request<T>) -> Option<u64> {
     req.headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0)
+        .get(http::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse::<u64>()
+        .ok()
 }
 
 impl<F, B: HttpBody, E> Future for ResponseFuture<F>
@@ -808,27 +983,19 @@ where
         let response = match result {
             Ok(response) => response,
             Err(err) => {
-                // Drop InFlightRequest -> ActiveRequestGuard decrements active_requests.
-                let _ = this.inflight.take();
+                // Records duration with `error.type`; dropping the guard decrements active_requests.
+                if let Some(inflight) = this.inflight.take() {
+                    inflight.record_error(std::any::type_name::<E>());
+                }
                 return Ready(Err(err));
             }
         };
 
         let metrics = match this.inflight.take() {
             None => None,
-            Some(InFlightRequest {
-                guard,
-                start,
-                path,
-                host,
-                req_body_size,
-            }) => {
+            Some(req) => {
                 let body_metrics = BodyMetrics {
-                    guard,
-                    start,
-                    path,
-                    host,
-                    req_body_size,
+                    req,
                     res_body_size: 0,
                     status: response.status().as_u16(),
                 };
@@ -1015,7 +1182,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(|_req: axum::http::Request<axum::body::Body>| async {
+            tower::service_fn(|_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| async {
                 std::future::pending::<Result<axum::http::Response<axum::body::Body>, std::convert::Infallible>>().await
             }),
         );
@@ -1259,7 +1426,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(move |_req: axum::http::Request<axum::body::Body>| {
+            tower::service_fn(move |_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| {
                 let body = body_slot_svc.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(axum::http::Response::new(body)) }
             }),
@@ -1332,7 +1499,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(move |_req: axum::http::Request<axum::body::Body>| {
+            tower::service_fn(move |_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| {
                 let body = body_slot_svc.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(axum::http::Response::new(body)) }
             }),
@@ -1435,7 +1602,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(move |_req: axum::http::Request<axum::body::Body>| {
+            tower::service_fn(move |_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| {
                 let body = body_slot_svc.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(axum::http::Response::new(body)) }
             }),
@@ -1522,6 +1689,8 @@ mod tests {
         fn assert_sync<T: Sync + 'static>() {}
 
         assert_send::<crate::ResponseBody<axum::body::Body>>();
+        assert_send::<crate::RequestBody<axum::body::Body>>();
+        assert_sync::<crate::RequestBody<http_body_util::Full<axum::body::Bytes>>>();
         assert_sync::<crate::ResponseBody<http_body_util::Full<axum::body::Bytes>>>();
         assert_send::<crate::ResponseFuture<axum::routing::future::RouteFuture<std::convert::Infallible>>>();
     }
@@ -1540,17 +1709,23 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let full_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"payload-full"))))
-        }));
-        let empty_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
-            let mut res = Response::new(Empty::<Bytes>::new());
-            *res.status_mut() = StatusCode::NO_CONTENT;
-            Ok::<_, Infallible>(res)
-        }));
-        let pending_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
-            std::future::pending::<Result<Response<Empty<Bytes>>, Infallible>>().await
-        }));
+        let full_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"payload-full"))))
+            },
+        ));
+        let empty_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                let mut res = Response::new(Empty::<Bytes>::new());
+                *res.status_mut() = StatusCode::NO_CONTENT;
+                Ok::<_, Infallible>(res)
+            },
+        ));
+        let pending_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                std::future::pending::<Result<Response<Empty<Bytes>>, Infallible>>().await
+            },
+        ));
 
         let skip_router = Router::<()>::new()
             .route("/healthz", get(|| async { "ok" }))
@@ -1600,10 +1775,12 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, Infallible>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
-                    let b = body_slot_svc.lock().unwrap().take().unwrap();
-                    async move { Ok::<_, Infallible>(Response::new(b)) }
-                }));
+                let mut svc = layer_c.layer(tower::service_fn(
+                    move |_req: Request<crate::RequestBody<axum::body::Body>>| {
+                        let b = body_slot_svc.lock().unwrap().take().unwrap();
+                        async move { Ok::<_, Infallible>(Response::new(b)) }
+                    },
+                ));
                 let mut req = Request::builder()
                     .method("GET")
                     .uri(route)
@@ -1627,10 +1804,12 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, Infallible>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
-                    let b = body_slot_svc.lock().unwrap().take().unwrap();
-                    async move { Ok::<_, Infallible>(Response::new(b)) }
-                }));
+                let mut svc = layer_c.layer(tower::service_fn(
+                    move |_req: Request<crate::RequestBody<axum::body::Body>>| {
+                        let b = body_slot_svc.lock().unwrap().take().unwrap();
+                        async move { Ok::<_, Infallible>(Response::new(b)) }
+                    },
+                ));
                 let req = Request::builder()
                     .method("GET")
                     .uri(route)
@@ -1661,10 +1840,12 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, std::io::Error>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
-                    let b = body_slot_svc.lock().unwrap().take().unwrap();
-                    async move { Ok::<_, Infallible>(Response::new(b)) }
-                }));
+                let mut svc = layer_c.layer(tower::service_fn(
+                    move |_req: Request<crate::RequestBody<axum::body::Body>>| {
+                        let b = body_slot_svc.lock().unwrap().take().unwrap();
+                        async move { Ok::<_, Infallible>(Response::new(b)) }
+                    },
+                ));
                 let req = Request::builder()
                     .method("GET")
                     .uri(route)
@@ -1770,16 +1951,24 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let mut full_svc = layer.layer(tower::service_fn(|_req: Request<()>| async {
-            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
-        }));
-        let mut stream_svc = layer.layer(tower::service_fn(|_req: Request<()>| async {
-            Ok::<_, Infallible>(Response::new(FourChunkBody(4)))
-        }));
+        let mut full_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
+            },
+        ));
+        let mut stream_svc = layer.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                Ok::<_, Infallible>(Response::new(FourChunkBody(4)))
+            },
+        ));
 
         // Warm up caches and OTel series lookup tables.
         for _ in 0..100 {
-            let mut req = Request::builder().method("GET").uri("/test").body(()).unwrap();
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/test")
+                .body(axum::body::Body::empty())
+                .unwrap();
             req.headers_mut()
                 .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
             let res = full_svc.call(req).await.unwrap();
@@ -1788,7 +1977,11 @@ mod tests {
 
         let t0 = Instant::now();
         for _ in 0..ITERS {
-            let mut req = Request::builder().method("GET").uri("/test").body(()).unwrap();
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/test")
+                .body(axum::body::Body::empty())
+                .unwrap();
             req.headers_mut()
                 .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
             let res = full_svc.call(req).await.unwrap();
@@ -1798,7 +1991,11 @@ mod tests {
 
         let t1 = Instant::now();
         for _ in 0..ITERS {
-            let mut req = Request::builder().method("GET").uri("/stream").body(()).unwrap();
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/stream")
+                .body(axum::body::Body::empty())
+                .unwrap();
             req.headers_mut()
                 .insert(axum::http::header::HOST, HeaderValue::from_static("api.example.com"));
             let res = stream_svc.call(req).await.unwrap();
@@ -1984,76 +2181,228 @@ mod tests {
     }
 
     #[test]
-    fn test_unit_host_cache_mru_eviction_and_dos_bounds() {
-        use crate::{intern_host, HostCache, MAX_CACHED_HOST_LEN};
-        use axum::http::{header, HeaderMap, HeaderValue};
+    fn test_unit_request_host_normalization() {
+        use crate::request_host;
+        use axum::http::{header, HeaderValue, Request};
 
-        assert!(intern_host(&HeaderMap::new()).is_none());
+        let with_host = |uri: &str, host: Option<&'static [u8]>| {
+            let mut req = Request::builder().uri(uri).body(()).unwrap();
+            if let Some(h) = host {
+                req.headers_mut().insert(header::HOST, HeaderValue::from_bytes(h).unwrap());
+            }
+            req
+        };
 
-        let mut h_unknown = HeaderMap::new();
-        h_unknown.insert(header::HOST, HeaderValue::from_static("unknown"));
-        assert!(intern_host(&h_unknown).is_none());
+        // Host header: port stripped, IPv6 brackets removed.
+        assert_eq!(
+            request_host(&with_host("/", Some(b"api.example.com"))),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            request_host(&with_host("/", Some(b"api.example.com:8080"))),
+            Some("api.example.com")
+        );
+        assert_eq!(request_host(&with_host("/", Some(b"10.1.2.80:443"))), Some("10.1.2.80"));
+        assert_eq!(request_host(&with_host("/", Some(b"[::1]:8080"))), Some("::1"));
+        assert_eq!(request_host(&with_host("/", Some(b"[::1]"))), Some("::1"));
+        // A non-numeric suffix is not a port.
+        assert_eq!(request_host(&with_host("/", Some(b"weird:host"))), Some("weird:host"));
 
-        let mut h_invalid = HeaderMap::new();
-        h_invalid.insert(header::HOST, HeaderValue::from_bytes(&[0xFF]).unwrap());
-        assert!(intern_host(&h_invalid).is_none());
+        // Missing, empty, or non-UTF-8 Host yields None.
+        assert_eq!(request_host(&with_host("/", None)), None);
+        assert_eq!(request_host(&with_host("/", Some(b""))), None);
+        assert_eq!(request_host(&with_host("/", Some(b":8080"))), None);
+        assert_eq!(request_host(&with_host("/", Some(&[0xFF]))), None);
 
-        let mut cache = HostCache::new();
-        let h1 = cache.intern("a.example.com");
-        assert!(Arc::ptr_eq(&h1, &cache.intern("a.example.com")));
-        let h2 = cache.intern("b.example.com");
-        let h3 = cache.intern("c.example.com");
-        let h4 = cache.intern("d.example.com");
-
-        // Promote h1 from slot 3 to slot 0 (swapping with h4 -> slots: [h1, h3, h2, h4]).
-        assert!(Arc::ptr_eq(&h1, &cache.intern("a.example.com")));
-        // Inserting h5 shifts right, evicting slot 3 (h4) while retaining h1, h3, h2, h5.
-        let h5 = cache.intern("e.example.com");
-        assert!(Arc::ptr_eq(&h1, &cache.intern("a.example.com")));
-        assert!(Arc::ptr_eq(&h2, &cache.intern("b.example.com")));
-        assert!(Arc::ptr_eq(&h3, &cache.intern("c.example.com")));
-        assert!(Arc::ptr_eq(&h5, &cache.intern("e.example.com")));
-        assert!(!Arc::ptr_eq(&h4, &cache.intern("d.example.com")));
-
-        // Oversized Host (> MAX_CACHED_HOST_LEN) bypasses TLS cache without evicting valid hosts.
-        let mut h_normal = HeaderMap::new();
-        h_normal.insert(header::HOST, HeaderValue::from_static("stable.example.com"));
-        let cached = intern_host(&h_normal).unwrap();
-
-        let long_host = format!("{}.example.com", "x".repeat(MAX_CACHED_HOST_LEN));
-        let mut h_long = HeaderMap::new();
-        h_long.insert(header::HOST, HeaderValue::from_str(&long_host).unwrap());
-        let long_arc = intern_host(&h_long).unwrap();
-        assert_eq!(long_arc.as_ref(), long_host.as_str());
-        assert!(Arc::ptr_eq(&cached, &intern_host(&h_normal).unwrap()));
+        // Absolute-form / HTTP/2 :authority in the URI wins over the Host header.
+        assert_eq!(
+            request_host(&with_host("https://h2.example.com:8443/x", Some(b"other.example.com"))),
+            Some("h2.example.com")
+        );
+        assert_eq!(
+            request_host(&with_host("http://[2001:db8::1]:80/x", None)),
+            Some("2001:db8::1")
+        );
     }
 
     #[test]
-    fn test_unit_compute_request_body_size() {
-        use crate::compute_request_body_size;
+    fn test_unit_server_address_source_modes() {
+        use crate::ServerAddressSource;
+        use axum::http::{header, HeaderValue, Request};
+
+        let mut req = Request::builder().uri("/").body(()).unwrap();
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("Api.Example.com:8080"));
+
+        // Default never trusts the client-controlled Host header.
+        assert!(ServerAddressSource::default().resolve(&req).is_none());
+
+        let fixed = ServerAddressSource::Fixed(Arc::from("svc.internal"));
+        assert_eq!(fixed.resolve(&req).as_deref(), Some("svc.internal"));
+
+        let allowed: Arc<str> = Arc::from("api.example.com");
+        let allowed_fn = Arc::clone(&allowed);
+        let mapped = ServerAddressSource::Mapped(Arc::new(move |h: &str| {
+            h.eq_ignore_ascii_case(&allowed_fn).then(|| Arc::clone(&allowed_fn))
+        }));
+        let resolved = mapped.resolve(&req).unwrap();
+        assert!(
+            Arc::ptr_eq(&resolved, &allowed),
+            "allow-list hit must reuse the pre-built Arc"
+        );
+
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static("attacker-random-1234.example"));
+        assert!(mapped.resolve(&req).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_server_address_label_from_builder() {
+        use axum::http::{header, HeaderValue};
+        use opentelemetry::Value;
+
+        async fn server_addresses(builder: HttpMetricsLayerBuilder, host: &'static str) -> Vec<Value> {
+            let (exporter, provider) = create_in_memory_provider();
+            let app = Router::<()>::new()
+                .route("/test", get(|| async { "ok" }))
+                .layer(builder.with_provider(provider.clone()).build());
+            let server = TestServer::new(app);
+            let response = server
+                .get("/test")
+                .add_header(header::HOST, HeaderValue::from_static(host))
+                .await;
+            assert_eq!(response.status_code(), 200);
+            let exported = collect_latest_metrics(&exporter, &provider);
+            f64_histogram_points(&exported, "http.server.request.duration")
+                .into_iter()
+                .filter_map(|(attrs, _, _)| attrs.into_iter().find(|(k, _)| k == "server.address").map(|(_, v)| v))
+                .collect()
+        }
+
+        assert_eq!(
+            server_addresses(HttpMetricsLayerBuilder::new(), "api.example.com:8080").await,
+            vec![Value::from("unknown")]
+        );
+        assert_eq!(
+            server_addresses(
+                HttpMetricsLayerBuilder::new().with_server_address("svc.internal"),
+                "api.example.com:8080"
+            )
+            .await,
+            vec![Value::from("svc.internal")]
+        );
+        let mapped = || {
+            HttpMetricsLayerBuilder::new()
+                .with_server_address_fn(|h| (h == "api.example.com").then(|| Arc::from("api.example.com")))
+        };
+        assert_eq!(
+            server_addresses(mapped(), "api.example.com:8080").await,
+            vec![Value::from("api.example.com")]
+        );
+        assert_eq!(
+            server_addresses(mapped(), "evil.example.com").await,
+            vec![Value::from("unknown")]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_body_size_counts_chunked_and_trusts_content_length() {
+        use axum::body::{Body, Bytes};
+        use axum::http::{header, Request};
+        use http_body_util::{BodyExt, Channel};
+        use tower::{Layer, Service};
+
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new().with_provider(provider.clone()).build();
+
+        // Reads the whole request body, then answers with an empty response.
+        let mut svc = layer.layer(tower::service_fn(|req: Request<crate::RequestBody<Body>>| async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            Ok::<_, std::convert::Infallible>(axum::http::Response::new(Body::from(body.len().to_string())))
+        }));
+
+        // 1. Streamed body without Content-Length: the actual bytes read are counted.
+        let (mut tx, chunked) = Channel::<Bytes, std::convert::Infallible>::new(4);
+        let sender = tokio::spawn(async move {
+            tx.send_data(Bytes::from_static(b"hello ")).await.unwrap();
+            tx.send_data(Bytes::from_static(b"chunked")).await.unwrap();
+        });
+        let req = Request::builder().method("POST").uri("/up").body(Body::new(chunked)).unwrap();
+        let res = svc.call(req).await.unwrap();
+        assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), "13");
+        sender.await.unwrap();
+
+        let exported = collect_latest_metrics(&exporter, &provider);
+        let sizes = u64_histogram_points(&exported, "http.server.request.body.size");
+        assert_eq!(sizes.len(), 1);
+        assert_eq!((sizes[0].1, sizes[0].2), (1, 13), "chunked request bytes must be counted");
+
+        // 2. Content-Length is trusted as is (cheap path, no counter), even if the handler
+        //    stops reading early.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/up")
+            .header(header::CONTENT_LENGTH, "5")
+            .body(Body::from("12345"))
+            .unwrap();
+        let res = svc.call(req).await.unwrap();
+        let _ = res.into_body().collect().await.unwrap();
+        let exported = collect_latest_metrics(&exporter, &provider);
+        let sizes = u64_histogram_points(&exported, "http.server.request.body.size");
+        assert_eq!((sizes[0].1, sizes[0].2), (2, 18));
+
+        // 3. Empty body without Content-Length records 0 without a counter.
+        let req = Request::builder().method("POST").uri("/up").body(Body::empty()).unwrap();
+        let res = svc.call(req).await.unwrap();
+        let _ = res.into_body().collect().await.unwrap();
+        let exported = collect_latest_metrics(&exporter, &provider);
+        let sizes = u64_histogram_points(&exported, "http.server.request.body.size");
+        assert_eq!((sizes[0].1, sizes[0].2), (3, 18));
+    }
+
+    #[test]
+    fn test_unit_request_body_wrapper_delegation() {
+        use crate::RequestBody;
+        use axum::body::Bytes;
+        use http_body::Body as HttpBody;
+        use http_body_util::Full;
+
+        let body = RequestBody {
+            inner: Full::new(Bytes::from_static(b"abc")),
+            counter: None,
+        };
+        assert_eq!(body.size_hint().exact(), Some(3));
+        assert!(!body.is_end_stream());
+        assert!(format!("{body:?}").contains("counted: false"));
+        assert_eq!(body.into_inner().size_hint().exact(), Some(3));
+    }
+
+    #[test]
+    fn test_unit_content_length() {
+        use crate::content_length;
         use axum::http::{header, HeaderValue, Request};
 
         let req_missing = Request::builder().body(()).unwrap();
-        assert_eq!(compute_request_body_size(&req_missing), 0);
+        assert_eq!(content_length(&req_missing), None);
 
         for (raw, expected) in [
-            ("0", 0u64),
-            ("1024", 1024),
-            ("5000000000", 5_000_000_000),
-            ("abc", 0),
-            ("-5", 0),
+            ("0", Some(0u64)),
+            ("1024", Some(1024)),
+            ("5000000000", Some(5_000_000_000)),
+            ("abc", None),
+            ("-5", None),
         ] {
             let mut req = Request::builder().body(()).unwrap();
             req.headers_mut()
                 .insert(header::CONTENT_LENGTH, HeaderValue::from_static(raw));
-            assert_eq!(compute_request_body_size(&req), expected);
+            assert_eq!(content_length(&req), expected);
         }
 
         let mut req_non_utf8 = Request::builder().body(()).unwrap();
         req_non_utf8
             .headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from_bytes(&[0xFF]).unwrap());
-        assert_eq!(compute_request_body_size(&req_non_utf8), 0);
+        assert_eq!(content_length(&req_non_utf8), None);
     }
 
     #[tokio::test]
@@ -2105,7 +2454,7 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let mut svc = layer.layer(tower::service_fn(|_req: Request<()>| {
+        let mut svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| {
             std::future::ready(Ok::<_, Infallible>(Response::new(SizedTestBody(Some(Bytes::from_static(
                 b"0123456789abcdef",
             ))))))
@@ -2114,7 +2463,7 @@ mod tests {
         let req = Request::builder()
             .method(Method::from_bytes(b"PURGE").unwrap())
             .uri("/no-matched-path")
-            .body(())
+            .body(axum::body::Body::empty())
             .unwrap();
 
         let fut = svc.call(req);
@@ -2146,22 +2495,41 @@ mod tests {
         assert_eq!(get_attr("url.scheme"), Some(Value::from("https")));
         assert_eq!(get_attr("http.response.status_code"), Some(Value::I64(200)));
 
-        // 2. Verify inner Service error decrements active_requests and records 0 histograms.
+        // 2. Verify inner Service error decrements active_requests and records duration with
+        //    `error.type` (no status code, no response body size).
         let (exporter_err, provider_err) = create_in_memory_provider();
         let layer_err = HttpMetricsLayerBuilder::new().with_provider(provider_err.clone()).build();
-        let mut err_svc = layer_err.layer(tower::service_fn(|_req: Request<()>| async {
-            Err::<Response<axum::body::Body>, &'static str>("inner failure")
-        }));
+        let mut err_svc = layer_err.layer(tower::service_fn(
+            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+                Err::<Response<axum::body::Body>, &'static str>("inner failure")
+            },
+        ));
 
         let err = err_svc
-            .call(Request::builder().method("GET").uri("/fail").body(()).unwrap())
+            .call(
+                Request::builder()
+                    .method("GET")
+                    .uri("/fail")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap_err();
         assert_eq!(err, "inner failure");
 
         let exported_err = collect_latest_metrics(&exporter_err, &provider_err);
         assert_eq!(active_request_values(&exported_err)[0].1, 0);
-        assert!(f64_histogram_points(&exported_err, "http.server.request.duration").is_empty());
+        let err_dur = f64_histogram_points(&exported_err, "http.server.request.duration");
+        assert_eq!(err_dur.len(), 1);
+        assert_eq!(err_dur[0].1, 1);
+        let err_attrs = &err_dur[0].0;
+        let get_err_attr = |k: &str| err_attrs.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        assert_eq!(get_err_attr("error.type"), Some(Value::from("&str")));
+        assert_eq!(get_err_attr("http.request.method"), Some(Value::from("GET")));
+        assert_eq!(get_err_attr("http.response.status_code"), None);
+        let err_req_size = u64_histogram_points(&exported_err, "http.server.request.body.size");
+        assert_eq!(err_req_size.len(), 1);
+        assert_eq!(err_req_size[0].1, 1);
         assert!(u64_histogram_points(&exported_err, "http.server.response.body.size").is_empty());
     }
 }
