@@ -1713,23 +1713,17 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let full_svc = layer.layer(tower::service_fn(
-            |_req: Request<axum::body::Body>| async {
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"payload-full"))))
-            },
-        ));
-        let empty_svc = layer.layer(tower::service_fn(
-            |_req: Request<axum::body::Body>| async {
-                let mut res = Response::new(Empty::<Bytes>::new());
-                *res.status_mut() = StatusCode::NO_CONTENT;
-                Ok::<_, Infallible>(res)
-            },
-        ));
-        let pending_svc = layer.layer(tower::service_fn(
-            |_req: Request<axum::body::Body>| async {
-                std::future::pending::<Result<Response<Empty<Bytes>>, Infallible>>().await
-            },
-        ));
+        let full_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"payload-full"))))
+        }));
+        let empty_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            let mut res = Response::new(Empty::<Bytes>::new());
+            *res.status_mut() = StatusCode::NO_CONTENT;
+            Ok::<_, Infallible>(res)
+        }));
+        let pending_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            std::future::pending::<Result<Response<Empty<Bytes>>, Infallible>>().await
+        }));
 
         let skip_router = Router::<()>::new()
             .route("/healthz", get(|| async { "ok" }))
@@ -1779,12 +1773,10 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, Infallible>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(
-                    move |_req: Request<axum::body::Body>| {
-                        let b = body_slot_svc.lock().unwrap().take().unwrap();
-                        async move { Ok::<_, Infallible>(Response::new(b)) }
-                    },
-                ));
+                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
+                    let b = body_slot_svc.lock().unwrap().take().unwrap();
+                    async move { Ok::<_, Infallible>(Response::new(b)) }
+                }));
                 let mut req = Request::builder()
                     .method("GET")
                     .uri(route)
@@ -1808,12 +1800,10 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, Infallible>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(
-                    move |_req: Request<axum::body::Body>| {
-                        let b = body_slot_svc.lock().unwrap().take().unwrap();
-                        async move { Ok::<_, Infallible>(Response::new(b)) }
-                    },
-                ));
+                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
+                    let b = body_slot_svc.lock().unwrap().take().unwrap();
+                    async move { Ok::<_, Infallible>(Response::new(b)) }
+                }));
                 let req = Request::builder()
                     .method("GET")
                     .uri(route)
@@ -1844,12 +1834,10 @@ mod tests {
                 let (mut tx, body) = Channel::<Bytes, std::io::Error>::new(4);
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
-                let mut svc = layer_c.layer(tower::service_fn(
-                    move |_req: Request<axum::body::Body>| {
-                        let b = body_slot_svc.lock().unwrap().take().unwrap();
-                        async move { Ok::<_, Infallible>(Response::new(b)) }
-                    },
-                ));
+                let mut svc = layer_c.layer(tower::service_fn(move |_req: Request<axum::body::Body>| {
+                    let b = body_slot_svc.lock().unwrap().take().unwrap();
+                    async move { Ok::<_, Infallible>(Response::new(b)) }
+                }));
                 let req = Request::builder()
                     .method("GET")
                     .uri(route)
@@ -1955,16 +1943,12 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let mut full_svc = layer.layer(tower::service_fn(
-            |_req: Request<axum::body::Body>| async {
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
-            },
-        ));
-        let mut stream_svc = layer.layer(tower::service_fn(
-            |_req: Request<axum::body::Body>| async {
-                Ok::<_, Infallible>(Response::new(FourChunkBody(4)))
-            },
-        ));
+        let mut full_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
+        }));
+        let mut stream_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Ok::<_, Infallible>(Response::new(FourChunkBody(4)))
+        }));
 
         // Warm up caches and OTel series lookup tables.
         for _ in 0..100 {
@@ -2306,10 +2290,7 @@ mod tests {
             server_addresses(mapped(), "api.example.com:8080").await,
             vec![Value::from("api.example.com")]
         );
-        assert_eq!(
-            server_addresses(mapped(), "evil.example.com").await,
-            Vec::<Value>::new()
-        );
+        assert_eq!(server_addresses(mapped(), "evil.example.com").await, Vec::<Value>::new());
     }
 
     #[tokio::test]
@@ -2538,11 +2519,9 @@ mod tests {
         //    `error.type` (no status code, no response body size).
         let (exporter_err, provider_err) = create_in_memory_provider();
         let layer_err = HttpMetricsLayerBuilder::new().with_provider(provider_err.clone()).build();
-        let mut err_svc = layer_err.layer(tower::service_fn(
-            |_req: Request<axum::body::Body>| async {
-                Err::<Response<axum::body::Body>, &'static str>("inner failure")
-            },
-        ));
+        let mut err_svc = layer_err.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+            Err::<Response<axum::body::Body>, &'static str>("inner failure")
+        }));
 
         let err = err_svc
             .call(
