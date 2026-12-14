@@ -101,8 +101,9 @@ The following metrics are exported following OpenTelemetry semantic conventions:
   omitted and `error.type` is set to the error's type name
 
 **http.server.request.body.size** (Histogram)
-- The HTTP request sizes in bytes: `Content-Length` when present, otherwise the bytes the
-  handler actually read (e.g. chunked uploads)
+- The HTTP request sizes in bytes: `Content-Length` when present; otherwise (e.g. chunked
+  uploads) the bytes the handler read before the response finished. Bytes the handler never
+  reads, such as an upload rejected early with 401, are not counted in that case
 - Labels: same as `http.server.request.duration`
 
 **http.server.response.body.size** (Histogram)

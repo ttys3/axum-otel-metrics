@@ -44,6 +44,7 @@
 //! }
 //! ```
 
+use axum::body::{Body, Bytes};
 use axum::http::Response;
 use axum::{extract::MatchedPath, http, http::Request};
 use bytes::Buf;
@@ -653,7 +654,8 @@ struct InFlightRequest {
 enum RequestBodySize {
     /// From `Content-Length`, or 0 for a body that is already at end of stream.
     Known(u64),
-    /// No `Content-Length`: bytes actually read through [`RequestBody`] so far.
+    /// No `Content-Length`: bytes the inner service read through [`RequestBody`] by the time
+    /// the request is recorded (response end or error). Unread bytes are not counted.
     Counted(Arc<AtomicU64>),
 }
 
@@ -838,31 +840,13 @@ impl<B: HttpBody> HttpBody for ResponseBody<B> {
 }
 
 pin_project! {
-    /// Request body wrapper for [`HttpMetrics`] that counts the request bytes read by the
-    /// inner service when the request carries no `Content-Length` (e.g. chunked uploads).
-    ///
-    /// The inner service receives `Request<RequestBody<B>>`. axum's `Route`, tonic and
-    /// tower-http services are generic over the request body type and accept it as is.
-    pub struct RequestBody<B> {
+    /// Request body wrapper that counts the bytes the inner service reads, used only when the
+    /// request carries no `Content-Length` and is not already at end of stream (e.g. chunked
+    /// uploads). It is erased into [`axum::body::Body`] before reaching the inner service.
+    struct RequestBody<B> {
         #[pin]
         inner: B,
-        counter: Option<Arc<AtomicU64>>,
-    }
-}
-
-impl<B> RequestBody<B> {
-    /// Consumes the wrapper and returns the inner body; bytes read afterwards are not counted.
-    pub fn into_inner(self) -> B {
-        self.inner
-    }
-}
-
-impl<B: fmt::Debug> fmt::Debug for RequestBody<B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RequestBody")
-            .field("inner", &self.inner)
-            .field("counted", &self.counter.is_some())
-            .finish()
+        counter: Arc<AtomicU64>,
     }
 }
 
@@ -874,9 +858,9 @@ impl<B: HttpBody> HttpBody for RequestBody<B> {
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.project();
         let poll = ready!(this.inner.poll_frame(cx));
-        if let (Some(counter), Some(Ok(frame))) = (this.counter.as_ref(), &poll) {
+        if let Some(Ok(frame)) = &poll {
             if let Some(data) = frame.data_ref() {
-                counter.fetch_add(data.remaining() as u64, Ordering::Relaxed);
+                this.counter.fetch_add(data.remaining() as u64, Ordering::Relaxed);
             }
         }
         Ready(poll)
@@ -893,10 +877,15 @@ impl<B: HttpBody> HttpBody for RequestBody<B> {
     }
 }
 
+/// The inner service receives a plain [`axum::body::Body`], so axum `from_fn` middleware,
+/// `Route` and `service_fn(|req: Request<Body>| ..)` fit under the layer unchanged.
+/// [`Body::new`] on a body that already is a `Body` is a downcast without allocation; only a
+/// request that needs byte counting is wrapped (and boxed) once.
 impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for HttpMetrics<S>
 where
-    S: Service<Request<RequestBody<ReqBody>>, Response = Response<ResBody>>,
-    ReqBody: HttpBody,
+    S: Service<Request<Body>, Response = Response<ResBody>>,
+    ReqBody: HttpBody<Data = Bytes> + Send + 'static,
+    ReqBody::Error: Into<axum::BoxError>,
     ResBody: HttpBody,
 {
     type Response = Response<ResponseBody<ResBody>>;
@@ -911,7 +900,7 @@ where
         let matched_path = req.extensions().get::<MatchedPath>().map(MatchedPath::as_str);
         if (self.state.skipper.skip)(matched_path.unwrap_or("")) {
             return ResponseFuture {
-                inner: self.service.call(req.map(|inner| RequestBody { inner, counter: None })),
+                inner: self.service.call(req.map(Body::new)),
                 inflight: None,
             };
         }
@@ -922,17 +911,18 @@ where
         let host = self.state.server_address.resolve(&req);
         // `Content-Length` is free to read and exact (hyper rejects bodies that disagree with it).
         // Only without it is the body wrapped with a shared counter, e.g. chunked uploads.
-        let (req_body_size, counter) = match content_length(&req) {
-            Some(len) => (RequestBodySize::Known(len), None),
-            None if req.body().is_end_stream() => (RequestBodySize::Known(0), None),
+        let (req_body_size, req) = match content_length(&req) {
+            Some(len) => (RequestBodySize::Known(len), req.map(Body::new)),
+            None if req.body().is_end_stream() => (RequestBodySize::Known(0), req.map(Body::new)),
             None => {
                 let counter = Arc::new(AtomicU64::new(0));
-                (RequestBodySize::Counted(Arc::clone(&counter)), Some(counter))
+                let size = RequestBodySize::Counted(Arc::clone(&counter));
+                (size, req.map(|inner| Body::new(RequestBody { inner, counter })))
             }
         };
         let start = Instant::now();
 
-        let inner = self.service.call(req.map(|inner| RequestBody { inner, counter }));
+        let inner = self.service.call(req);
 
         // ref https://github.com/open-telemetry/semantic-conventions/blob/main/docs/http/http-metrics.md#metric-httpserveractive_requests
         // http.request.method and url.scheme is required
@@ -1182,7 +1172,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(|_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| async {
+            tower::service_fn(|_req: axum::http::Request<axum::body::Body>| async {
                 std::future::pending::<Result<axum::http::Response<axum::body::Body>, std::convert::Infallible>>().await
             }),
         );
@@ -1426,7 +1416,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(move |_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| {
+            tower::service_fn(move |_req: axum::http::Request<axum::body::Body>| {
                 let body = body_slot_svc.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(axum::http::Response::new(body)) }
             }),
@@ -1499,7 +1489,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(move |_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| {
+            tower::service_fn(move |_req: axum::http::Request<axum::body::Body>| {
                 let body = body_slot_svc.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(axum::http::Response::new(body)) }
             }),
@@ -1602,7 +1592,7 @@ mod tests {
 
         let mut svc = tower::Layer::layer(
             &layer,
-            tower::service_fn(move |_req: axum::http::Request<crate::RequestBody<axum::body::Body>>| {
+            tower::service_fn(move |_req: axum::http::Request<axum::body::Body>| {
                 let body = body_slot_svc.lock().unwrap().take().unwrap();
                 async move { Ok::<_, Infallible>(axum::http::Response::new(body)) }
             }),
@@ -1690,7 +1680,6 @@ mod tests {
 
         assert_send::<crate::ResponseBody<axum::body::Body>>();
         assert_send::<crate::RequestBody<axum::body::Body>>();
-        assert_sync::<crate::RequestBody<http_body_util::Full<axum::body::Bytes>>>();
         assert_sync::<crate::ResponseBody<http_body_util::Full<axum::body::Bytes>>>();
         assert_send::<crate::ResponseFuture<axum::routing::future::RouteFuture<std::convert::Infallible>>>();
     }
@@ -1710,19 +1699,19 @@ mod tests {
             .build();
 
         let full_svc = layer.layer(tower::service_fn(
-            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+            |_req: Request<axum::body::Body>| async {
                 Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"payload-full"))))
             },
         ));
         let empty_svc = layer.layer(tower::service_fn(
-            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+            |_req: Request<axum::body::Body>| async {
                 let mut res = Response::new(Empty::<Bytes>::new());
                 *res.status_mut() = StatusCode::NO_CONTENT;
                 Ok::<_, Infallible>(res)
             },
         ));
         let pending_svc = layer.layer(tower::service_fn(
-            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+            |_req: Request<axum::body::Body>| async {
                 std::future::pending::<Result<Response<Empty<Bytes>>, Infallible>>().await
             },
         ));
@@ -1776,7 +1765,7 @@ mod tests {
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
                 let mut svc = layer_c.layer(tower::service_fn(
-                    move |_req: Request<crate::RequestBody<axum::body::Body>>| {
+                    move |_req: Request<axum::body::Body>| {
                         let b = body_slot_svc.lock().unwrap().take().unwrap();
                         async move { Ok::<_, Infallible>(Response::new(b)) }
                     },
@@ -1805,7 +1794,7 @@ mod tests {
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
                 let mut svc = layer_c.layer(tower::service_fn(
-                    move |_req: Request<crate::RequestBody<axum::body::Body>>| {
+                    move |_req: Request<axum::body::Body>| {
                         let b = body_slot_svc.lock().unwrap().take().unwrap();
                         async move { Ok::<_, Infallible>(Response::new(b)) }
                     },
@@ -1841,7 +1830,7 @@ mod tests {
                 let body_slot = Arc::new(std::sync::Mutex::new(Some(body)));
                 let body_slot_svc = Arc::clone(&body_slot);
                 let mut svc = layer_c.layer(tower::service_fn(
-                    move |_req: Request<crate::RequestBody<axum::body::Body>>| {
+                    move |_req: Request<axum::body::Body>| {
                         let b = body_slot_svc.lock().unwrap().take().unwrap();
                         async move { Ok::<_, Infallible>(Response::new(b)) }
                     },
@@ -1952,12 +1941,12 @@ mod tests {
             .build();
 
         let mut full_svc = layer.layer(tower::service_fn(
-            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+            |_req: Request<axum::body::Body>| async {
                 Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
             },
         ));
         let mut stream_svc = layer.layer(tower::service_fn(
-            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+            |_req: Request<axum::body::Body>| async {
                 Ok::<_, Infallible>(Response::new(FourChunkBody(4)))
             },
         ));
@@ -2316,7 +2305,7 @@ mod tests {
         let layer = HttpMetricsLayerBuilder::new().with_provider(provider.clone()).build();
 
         // Reads the whole request body, then answers with an empty response.
-        let mut svc = layer.layer(tower::service_fn(|req: Request<crate::RequestBody<Body>>| async move {
+        let mut svc = layer.layer(tower::service_fn(|req: Request<Body>| async move {
             let body = req.into_body().collect().await.unwrap().to_bytes();
             Ok::<_, std::convert::Infallible>(axum::http::Response::new(Body::from(body.len().to_string())))
         }));
@@ -2366,15 +2355,47 @@ mod tests {
         use axum::body::Bytes;
         use http_body::Body as HttpBody;
         use http_body_util::Full;
+        use std::sync::atomic::AtomicU64;
 
         let body = RequestBody {
             inner: Full::new(Bytes::from_static(b"abc")),
-            counter: None,
+            counter: Arc::new(AtomicU64::new(0)),
         };
         assert_eq!(body.size_hint().exact(), Some(3));
         assert!(!body.is_end_stream());
-        assert!(format!("{body:?}").contains("counted: false"));
-        assert_eq!(body.into_inner().size_hint().exact(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn test_inner_service_typed_on_axum_body_fits_under_layer() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use axum::middleware::{from_fn, Next};
+        use axum::response::Response;
+        use tower::ServiceBuilder;
+
+        // `from_fn` only implements `Service<Request<Body>>`; it must compile as the inner
+        // service of the metrics layer.
+        async fn auth(req: Request<Body>, next: Next) -> Result<Response, StatusCode> {
+            if req.headers().contains_key("x-token") {
+                Ok(next.run(req).await)
+            } else {
+                Err(StatusCode::UNAUTHORIZED)
+            }
+        }
+
+        let (exporter, provider) = create_in_memory_provider();
+        let metrics = HttpMetricsLayerBuilder::new().with_provider(provider.clone()).build();
+        let app = Router::<()>::new()
+            .route("/secure", get(|| async { "ok" }))
+            .layer(ServiceBuilder::new().layer(metrics).layer(from_fn(auth)));
+
+        let server = TestServer::new(app);
+        assert_eq!(server.get("/secure").await.status_code(), 401);
+        assert_eq!(server.get("/secure").add_header("x-token", "t").await.status_code(), 200);
+
+        let exported = collect_latest_metrics(&exporter, &provider);
+        let durations = f64_histogram_points(&exported, "http.server.request.duration");
+        assert_eq!(durations.iter().map(|(_, count, _)| count).sum::<u64>(), 2);
     }
 
     #[test]
@@ -2454,7 +2475,7 @@ mod tests {
             .with_provider(provider.clone())
             .build();
 
-        let mut svc = layer.layer(tower::service_fn(|_req: Request<crate::RequestBody<axum::body::Body>>| {
+        let mut svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| {
             std::future::ready(Ok::<_, Infallible>(Response::new(SizedTestBody(Some(Bytes::from_static(
                 b"0123456789abcdef",
             ))))))
@@ -2500,7 +2521,7 @@ mod tests {
         let (exporter_err, provider_err) = create_in_memory_provider();
         let layer_err = HttpMetricsLayerBuilder::new().with_provider(provider_err.clone()).build();
         let mut err_svc = layer_err.layer(tower::service_fn(
-            |_req: Request<crate::RequestBody<axum::body::Body>>| async {
+            |_req: Request<axum::body::Body>| async {
                 Err::<Response<axum::body::Body>, &'static str>("inner failure")
             },
         ));
