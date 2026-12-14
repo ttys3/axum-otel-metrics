@@ -380,7 +380,8 @@ fn strip_port(authority: &str) -> &str {
         };
     }
     match authority.rsplit_once(':') {
-        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        // A host part that still contains ':' is an unbracketed IPv6 literal, not `host:port`.
+        Some((host, port)) if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => host,
         _ => authority,
     }
 }
@@ -2199,6 +2200,9 @@ mod tests {
         assert_eq!(request_host(&with_host("/", Some(b"10.1.2.80:443"))), Some("10.1.2.80"));
         assert_eq!(request_host(&with_host("/", Some(b"[::1]:8080"))), Some("::1"));
         assert_eq!(request_host(&with_host("/", Some(b"[::1]"))), Some("::1"));
+        // Unbracketed IPv6 has no port to strip.
+        assert_eq!(request_host(&with_host("/", Some(b"2001:db8::1"))), Some("2001:db8::1"));
+        assert_eq!(request_host(&with_host("/", Some(b"::1"))), Some("::1"));
         // A non-numeric suffix is not a port.
         assert_eq!(request_host(&with_host("/", Some(b"weird:host"))), Some("weird:host"));
 
