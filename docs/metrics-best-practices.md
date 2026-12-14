@@ -130,10 +130,12 @@ With `opentelemetry` 0.33+, you can opt into pre-bound metric instruments (`Boun
 ```toml
 [dependencies]
 axum-otel-metrics = { version = "0.14", features = ["bound-instruments"] }
-opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "experimental_metrics_bound_instruments"] }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 ```
 
-This feature is opt-in because `opentelemetry_sdk` must also compile with `experimental_metrics_bound_instruments` enabled; if only `opentelemetry` enables it without the SDK feature, `opentelemetry_sdk` falls back to no-op bound instruments.
+The feature turns on `experimental_metrics_bound_instruments` in both `opentelemetry` and `opentelemetry_sdk`. The SDK part matters: with only the API feature, `bind()` returns a no-op handle and every measurement is silently dropped. Cargo feature unification applies it to your `opentelemetry_sdk` as long as both use the same 0.33.x release line.
+
+Bound handles keep their series for their whole lifetime. That has two side effects. A handle bound while the stream was at its cardinality limit keeps recording into `otel.metric.overflow=true`. And under delta temporality, a held handle keeps its idle series from being evicted. To limit both, each thread drops its whole histogram cache every 60 seconds and binds again on next use. After a cardinality burst, hot series return to their own labels within one or two intervals. The `http.server.active_requests` handles are never re-bound: that stream has at most 20 attribute sets, far below the default limit of 2000.
 
 ---
 

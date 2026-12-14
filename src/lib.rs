@@ -58,6 +58,10 @@ use std::task::Poll::Ready;
 use std::task::{ready, Context, Poll};
 use std::time::Instant;
 
+// Linked only so `bound-instruments` turns on the SDK's real `bind` implementation (see Cargo.toml).
+#[cfg(feature = "bound-instruments")]
+use opentelemetry_sdk as _;
+
 use opentelemetry::metrics::{Histogram, UpDownCounter};
 use opentelemetry::{global, KeyValue, Value};
 use opentelemetry_semantic_conventions::attribute::{
@@ -157,6 +161,12 @@ pub struct MetricState {
     ///
     /// Initialized lazily on first actual request for each `(method, scheme)` pair so unused
     /// series are never pre-registered in the SDK's cumulative `ValueMap`.
+    ///
+    /// Unlike the histogram cache these handles are never re-bound: this stream has at most
+    /// 20 attribute sets (10 methods x 2 schemes), far below the SDK's default cardinality
+    /// limit of 2000, so a handle can only land on the overflow series if a `View` caps this
+    /// instrument below 20. Re-binding would also split one request's `+1` and `-1` across
+    /// two handles.
     #[cfg(feature = "bound-instruments")]
     bound_active: Arc<[[OnceLock<opentelemetry::metrics::BoundUpDownCounter<i64>>; 2]; 10]>,
 }
@@ -595,8 +605,23 @@ mod bound_cache {
     };
     use std::cell::RefCell;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     const BOUND_CACHE_SETS: usize = 128;
+
+    /// How long a thread-local cache keeps its bound handles before dropping all of them.
+    ///
+    /// A bound handle never changes series once bound. If it was bound while the SDK stream was
+    /// at its cardinality limit, it stays on the `otel.metric.overflow=true` series until it is
+    /// dropped and bound again. While held, it also keeps its series out of delta-temporality
+    /// eviction (the SDK skips trackers with live bound handles). Dropping the whole cache on a
+    /// fixed interval bounds both effects to one interval, at the cost of re-binding each hot
+    /// series once per interval per thread.
+    pub(super) const REBIND_INTERVAL: Duration = Duration::from_secs(60);
+
+    /// When the caller has no timestamp at hand (`http.server.request.duration` disabled), read
+    /// the clock only once every this many recordings.
+    const CLOCK_CHECK_EVERY: u32 = 256;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct PackedMeta(u32);
@@ -656,15 +681,80 @@ mod bound_cache {
         }
     }
 
-    struct BoundHistogramCache {
+    pub(super) struct BoundHistogramCache {
         sets: [[Option<BoundHistogramEntry>; 2]; BOUND_CACHE_SETS],
+        /// When the cache is next dropped wholesale. `None` until the first timestamp is seen.
+        flush_at: Option<Instant>,
+        /// Recordings since the clock was last read, for callers that pass no timestamp.
+        clock_skip: u32,
     }
 
     impl BoundHistogramCache {
-        const fn new() -> Self {
+        pub(super) const fn new() -> Self {
             Self {
                 sets: [const { [None, None] }; BOUND_CACHE_SETS],
+                flush_at: None,
+                clock_skip: 0,
             }
+        }
+
+        /// Drops every bound handle once [`REBIND_INTERVAL`] has passed, so handles stuck on the
+        /// overflow series are re-bound and idle series become evictable again.
+        ///
+        /// Returns `true` if the cache was flushed.
+        #[inline]
+        pub(super) fn maybe_flush(&mut self, now: Option<Instant>) -> bool {
+            let now = match now {
+                Some(now) => now,
+                None => {
+                    self.clock_skip += 1;
+                    if self.clock_skip < CLOCK_CHECK_EVERY {
+                        return false;
+                    }
+                    self.clock_skip = 0;
+                    Instant::now()
+                }
+            };
+            match self.flush_at {
+                Some(deadline) if now < deadline => false,
+                Some(_) => {
+                    self.clear();
+                    self.flush_at = Some(now + REBIND_INTERVAL);
+                    true
+                }
+                None => {
+                    self.flush_at = Some(now + REBIND_INTERVAL);
+                    false
+                }
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn clear(&mut self) {
+            for set in &mut self.sets {
+                *set = [None, None];
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.sets.iter().flatten().filter(|e| e.is_some()).count()
+        }
+
+        #[cfg(test)]
+        pub(super) fn insert_dummy(&mut self, state: &MetricState, route: &RouteLabel) {
+            let entry = Self::bind_entry(
+                state,
+                MethodLabel::Get,
+                SchemeLabel::Http,
+                200,
+                PackedMeta::new(200, MethodLabel::Get, SchemeLabel::Http),
+                0,
+                route,
+                &None,
+            );
+            self.sets[0][0] = Some(entry);
         }
 
         #[inline]
@@ -777,6 +867,7 @@ mod bound_cache {
         route_hash: u64,
         host: &Option<Arc<str>>,
         host_hash: u64,
+        now: Option<Instant>,
         latency: Option<f64>,
         req_body_size: u64,
         res_body_size: u64,
@@ -784,22 +875,48 @@ mod bound_cache {
         if route.as_str().len() > MAX_CACHED_ROUTE_LEN || host.as_deref().is_some_and(|h| h.len() > MAX_CACHED_HOST_LEN) {
             return false;
         }
+        // This runs from `BodyMetrics::drop`, which can happen during thread-local teardown
+        // (e.g. a response body owned by another thread-local). `with` would panic inside `Drop`
+        // once this slot is destroyed, so fall back to the unbound path instead. A re-entrant
+        // borrow cannot happen today, but is handled the same way rather than panicking.
+        BOUND_HISTOGRAM_CACHE
+            .try_with(|cache| {
+                let Ok(mut cache) = cache.try_borrow_mut() else {
+                    return false;
+                };
+                cache.maybe_flush(now);
+                cache.record(
+                    state,
+                    method,
+                    scheme,
+                    status,
+                    route,
+                    route_hash,
+                    host,
+                    host_hash,
+                    latency,
+                    req_body_size,
+                    res_body_size,
+                );
+                true
+            })
+            .unwrap_or(false)
+    }
+
+    /// Makes the current thread's cache flush on its next recording, as if
+    /// [`REBIND_INTERVAL`] had elapsed.
+    #[cfg(test)]
+    pub(super) fn expire_thread_cache() {
         BOUND_HISTOGRAM_CACHE.with(|cache| {
-            cache.borrow_mut().record(
-                state,
-                method,
-                scheme,
-                status,
-                route,
-                route_hash,
-                host,
-                host_hash,
-                latency,
-                req_body_size,
-                res_body_size,
-            );
+            let mut cache = cache.borrow_mut();
+            cache.flush_at = Some(Instant::now());
+            cache.clock_skip = CLOCK_CHECK_EVERY;
         });
-        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn thread_cache_len() -> usize {
+        BOUND_HISTOGRAM_CACHE.with(|cache| cache.borrow().len())
     }
 }
 
@@ -1206,7 +1323,12 @@ impl BodyMetrics {
             return;
         }
 
-        let latency = req.start.map(|s| s.elapsed().as_secs_f64());
+        // Read the clock once and share it between the latency and the bound cache's flush check.
+        let now = req.start.map(|_| Instant::now());
+        let latency = req
+            .start
+            .zip(now)
+            .map(|(start, now)| now.saturating_duration_since(start).as_secs_f64());
         let req_body_size = req.req_body_size.get();
         let res_body_size = self.res_body_size;
 
@@ -1220,6 +1342,7 @@ impl BodyMetrics {
             req.route_hash,
             &req.host,
             req.host_hash,
+            now,
             latency,
             req_body_size,
             res_body_size,
@@ -3608,5 +3731,177 @@ mod tests {
         assert_eq!(err_req_size.len(), 1);
         assert_eq!(err_req_size[0].1, 1);
         assert!(u64_histogram_points(&exported_err, "http.server.response.body.size").is_empty());
+    }
+
+    /// Total data-point count and the `http.route` / `otel.metric.overflow` label of each
+    /// `http.server.response.body.size` point.
+    fn res_size_series(metrics: &[opentelemetry_sdk::metrics::data::ResourceMetrics]) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = u64_histogram_points(metrics, "http.server.response.body.size")
+            .into_iter()
+            .map(|(attrs, count, _sum)| {
+                let label = attrs
+                    .iter()
+                    .find(|(k, _)| k == "http.route" || k == "otel.metric.overflow")
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .unwrap_or_default();
+                (label, count)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[cfg(feature = "bound-instruments")]
+    #[test]
+    fn test_bound_cache_flushes_every_rebind_interval() {
+        use super::bound_cache::{BoundHistogramCache, REBIND_INTERVAL};
+        use std::time::{Duration, Instant};
+
+        let (_exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new().with_provider(provider).build();
+        let route = super::RouteLabel::Static("/flush");
+        let mut cache = BoundHistogramCache::new();
+
+        // With a timestamp: the first one only arms the deadline.
+        let t0 = Instant::now();
+        cache.insert_dummy(&layer.state, &route);
+        assert!(!cache.maybe_flush(Some(t0)));
+        assert!(!cache.maybe_flush(Some(t0 + REBIND_INTERVAL - Duration::from_millis(1))));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.maybe_flush(Some(t0 + REBIND_INTERVAL)));
+        assert_eq!(cache.len(), 0);
+
+        // Without a timestamp: the clock is consulted only every 256 recordings, and the
+        // deadline (now real time, well in the past) then triggers the flush.
+        let mut cache = BoundHistogramCache::new();
+        assert!(!cache.maybe_flush(Some(t0 - REBIND_INTERVAL)));
+        cache.insert_dummy(&layer.state, &route);
+        for _ in 0..255 {
+            assert!(!cache.maybe_flush(None));
+        }
+        assert_eq!(cache.len(), 1);
+        assert!(cache.maybe_flush(None));
+        assert_eq!(cache.len(), 0);
+    }
+
+    /// A series first bound while the stream is at its cardinality limit lands on the overflow
+    /// series. Flushing the thread-local cache must let it recover its own labels, and must stop
+    /// pinning idle series against delta-temporality eviction.
+    #[cfg(feature = "bound-instruments")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_bound_cache_recovers_from_cardinality_overflow() {
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use opentelemetry_sdk::metrics::{InMemoryMetricExporterBuilder, Instrument, Stream};
+        use tower::Service;
+
+        let exporter = InMemoryMetricExporterBuilder::new()
+            .with_temporality(Temporality::Delta)
+            .build();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .with_view(|i: &Instrument| {
+                (i.name() == "http.server.response.body.size")
+                    .then(|| Stream::builder().with_cardinality_limit(3).build().unwrap())
+            })
+            .build();
+        let layer = HttpMetricsLayerBuilder::new()
+            .with_request_duration(false)
+            .with_request_body_size(false)
+            .with_active_requests(false)
+            .with_provider(provider.clone())
+            .build();
+        let mut app = Router::<()>::new()
+            .route("/a", get(|| async { "a" }))
+            .route("/b", get(|| async { "b" }))
+            .route("/c", get(|| async { "c" }))
+            .route("/hot", get(|| async { "hot" }))
+            .layer(layer);
+        let mut hit = async |path: &str| {
+            let req = Request::get(path).body(axum::body::Body::empty()).unwrap();
+            let res = app.call(req).await.unwrap();
+            let _ = res.into_body().collect().await.unwrap();
+        };
+        let overflow = || vec![("otel.metric.overflow=true".to_string(), 1)];
+
+        // Burst fills the limit; /hot is first bound while full and lands on overflow.
+        for path in ["/a", "/b", "/c", "/hot"] {
+            hit(path).await;
+        }
+        let m = collect_latest_metrics(&exporter, &provider);
+        assert_eq!(res_size_series(&m).len(), 4);
+
+        // Burst over. Without a flush, /hot stays on overflow, and the idle /a /b /c are pinned
+        // by their cached handles so delta eviction cannot free them.
+        hit("/hot").await;
+        assert_eq!(res_size_series(&collect_latest_metrics(&exporter, &provider)), overflow());
+        hit("/hot").await;
+        assert_eq!(res_size_series(&collect_latest_metrics(&exporter, &provider)), overflow());
+
+        // Interval elapses: the flush drops every handle. /a /b /c are still counted until the
+        // next collect evicts them, so /hot re-binds to overflow this one time.
+        super::bound_cache::expire_thread_cache();
+        hit("/hot").await;
+        assert_eq!(super::bound_cache::thread_cache_len(), 1);
+        assert_eq!(res_size_series(&collect_latest_metrics(&exporter, &provider)), overflow());
+
+        // Next interval: room is free again, so /hot gets its own series back.
+        super::bound_cache::expire_thread_cache();
+        hit("/hot").await;
+        assert_eq!(
+            res_size_series(&collect_latest_metrics(&exporter, &provider)),
+            vec![("http.route=/hot".to_string(), 1)]
+        );
+    }
+
+    /// A response body dropped from a thread-local destructor, after the bound cache's own slot
+    /// is gone, must still record (through the unbound path) instead of panicking in `Drop`.
+    #[test]
+    fn test_body_dropped_during_tls_teardown_does_not_panic() {
+        use axum::body::Bytes;
+        use axum::http::{Request, Response};
+        use http_body_util::{BodyExt, Full};
+        use std::cell::RefCell;
+        use std::convert::Infallible;
+        use tower::{Layer, Service};
+
+        thread_local! {
+            static HELD: RefCell<Option<Box<dyn std::any::Any>>> = const { RefCell::new(None) };
+        }
+
+        let (exporter, provider) = create_in_memory_provider();
+        let layer = HttpMetricsLayerBuilder::new().with_provider(provider.clone()).build();
+
+        std::thread::spawn(move || {
+            // Touch HELD first: thread-local destructors run in reverse registration order, so
+            // HELD is destroyed after the bound cache, which the first request registers.
+            HELD.with(|_| {});
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(async {
+                let mut svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"1234"))))
+                }));
+                let res = svc
+                    .call(Request::get("/x").body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let _ = res.into_body().collect().await.unwrap();
+
+                // Keep the second body unfinished, so its metrics are recorded only when HELD is
+                // destroyed at thread exit.
+                let res = svc
+                    .call(Request::get("/x").body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                HELD.with(|h| *h.borrow_mut() = Some(Box::new(res.into_body())));
+            });
+        })
+        .join()
+        .expect("thread exit must not panic");
+
+        let m = collect_latest_metrics(&exporter, &provider);
+        let total: u64 = res_size_series(&m).iter().map(|(_, count)| count).sum();
+        assert_eq!(total, 2);
+        assert_eq!(active_request_values(&m)[0].1, 0);
     }
 }

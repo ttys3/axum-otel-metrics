@@ -153,13 +153,15 @@ let metrics = HttpMetricsLayerBuilder::new()
 
 Enable the `bound-instruments` feature to pre-bind `BoundUpDownCounter` and thread-local `BoundHistogram` handles per metric series, bypassing OpenTelemetry SDK attribute hashing and map lookups on hot paths.
 
-> **Important:** Because `opentelemetry` 0.33 gates bound instruments behind an experimental Cargo feature, you **must** also enable `experimental_metrics_bound_instruments` on `opentelemetry_sdk` in your application's `Cargo.toml` (otherwise the SDK falls back to a no-op bound instrument):
-
 ```toml
 [dependencies]
 axum-otel-metrics = { version = "0.14", features = ["bound-instruments"] }
-opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "experimental_metrics_bound_instruments"] }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 ```
+
+The feature also turns on `experimental_metrics_bound_instruments` in `opentelemetry_sdk` (through Cargo feature unification), so you don't need to enable it yourself. Without that SDK feature, every bound handle would be a no-op and measurements would be silently dropped. Your `opentelemetry_sdk` must be the same 0.33.x release line as this crate's.
+
+Each worker thread drops its cached histogram handles every 60 seconds and binds them again on next use. A handle bound while a stream was at its cardinality limit records into the `otel.metric.overflow=true` series until it is re-bound. While a handle is held, the SDK also can't evict its series under delta temporality. Dropping the cache limits both effects to about one or two intervals.
 
 ## OpenTelemetry Rust Status and Releases
 
