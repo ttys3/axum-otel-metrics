@@ -14,7 +14,13 @@ exclude = [".github/*", "examples/*", "tests/*"]
 
 [features]
 default = []
-bound-instruments = ["opentelemetry/experimental_metrics_bound_instruments"]
+# Enables the SDK side too: with only the API feature, `SyncInstrument::bind` falls back to a
+# no-op handle and every bound measurement is silently dropped.
+bound-instruments = [
+    "opentelemetry/experimental_metrics_bound_instruments",
+    "dep:opentelemetry_sdk",
+    "opentelemetry_sdk/experimental_metrics_bound_instruments",
+]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
@@ -25,9 +31,12 @@ opentelemetry-semantic-conventions = { version = "0.33", features = ["semconv_ex
 tower = { version = "0.5", default-features = false }
 pin-project-lite = "0.2"
 http-body = "1.0"
+# Only pulled in by `bound-instruments`, to force the SDK's real `bind` implementation through
+# Cargo feature unification. Not referenced from code.
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics"], optional = true }
 
 [dev-dependencies]
-opentelemetry_sdk = { version = "0.33.0", features = ["rt-tokio", "testing", "experimental_metrics_bound_instruments"] }
+opentelemetry_sdk = { version = "0.33.0", features = ["rt-tokio", "testing", "experimental_metrics_bound_instruments", "spec_unstable_metrics_views"] }
 tokio = { version = "1.52", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 axum-test = "21.0.0"
 opentelemetry-otlp = { version = "0.33.0", features = ["tokio"] }
