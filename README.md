@@ -98,7 +98,7 @@ The following metrics are exported following OpenTelemetry semantic conventions:
 - The HTTP request latencies in seconds, measured until the response body finishes streaming
 - Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`, `url.scheme`
 - When the inner service returns `Err` (no response sent), `http.response.status_code` is
-  omitted and `error.type` is set to the error's type name
+  omitted and `error.type` is set to `_OTHER`
 
 **http.server.request.body.size** (Histogram)
 - The HTTP request sizes in bytes: `Content-Length` when present; otherwise (e.g. chunked
