@@ -150,6 +150,11 @@ const HTTP_REQ_SIZE_HISTOGRAM_BUCKETS: &[f64] = &[
     10.0 * MB,  // 10 MB
 ];
 
+/// `error.type` for an inner service `Err`. The semconv fallback value: stable across
+/// toolchains, unlike `std::any::type_name`, and the error type is not known in general
+/// (e.g. tower's `BoxError`).
+const ERROR_TYPE_OTHER: &str = "_OTHER";
+
 const X_FORWARDED_PROTO: http::HeaderName = http::HeaderName::from_static("x-forwarded-proto");
 const X_FORWARDED_PROTOCOL: http::HeaderName = http::HeaderName::from_static("x-forwarded-protocol");
 const X_FORWARDED_SSL: http::HeaderName = http::HeaderName::from_static("x-forwarded-ssl");
@@ -688,7 +693,7 @@ impl InFlightRequest {
     /// Records a request whose inner service returned `Err` before producing a response.
     ///
     /// Per the OTel HTTP semantic conventions, `http.response.status_code` is omitted because
-    /// no response was sent, and `error.type` carries the error's type name. Only
+    /// no response was sent, and `error.type` is `_OTHER`. Only
     /// `http.server.request.duration` and `http.server.request.body.size` are recorded:
     /// there is no response body to measure.
     #[inline(never)]
@@ -975,7 +980,7 @@ where
             Err(err) => {
                 // Records duration with `error.type`; dropping the guard decrements active_requests.
                 if let Some(inflight) = this.inflight.take() {
-                    inflight.record_error(std::any::type_name::<E>());
+                    inflight.record_error(ERROR_TYPE_OTHER);
                 }
                 return Ready(Err(err));
             }
@@ -2545,7 +2550,7 @@ mod tests {
         assert_eq!(err_dur[0].1, 1);
         let err_attrs = &err_dur[0].0;
         let get_err_attr = |k: &str| err_attrs.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
-        assert_eq!(get_err_attr("error.type"), Some(Value::from("&str")));
+        assert_eq!(get_err_attr("error.type"), Some(Value::from("_OTHER")));
         assert_eq!(get_err_attr("http.request.method"), Some(Value::from("GET")));
         assert_eq!(get_err_attr("http.response.status_code"), None);
         let err_req_size = u64_histogram_points(&exported_err, "http.server.request.body.size");
