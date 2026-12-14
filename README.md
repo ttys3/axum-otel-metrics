@@ -96,7 +96,8 @@ The following metrics are exported following OpenTelemetry semantic conventions:
 
 **http.server.request.duration** (Histogram)
 - The HTTP request latencies in seconds, measured until the response body finishes streaming
-- Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`, `url.scheme`
+- Labels: `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme`, and
+  `server.address` when configured (see below)
 - When the inner service returns `Err` (no response sent), `http.response.status_code` is
   omitted and `error.type` is set to `_OTHER`
 
@@ -108,12 +109,13 @@ The following metrics are exported following OpenTelemetry semantic conventions:
 
 **http.server.response.body.size** (Histogram)
 - The HTTP response sizes in bytes actually sent
-- Labels: `http.request.method`, `http.route`, `http.response.status_code`, `server.address`, `url.scheme`
+- Labels: same as `http.server.request.duration`
 
 ### `server.address`
 
 The `Host` header is chosen by the client, so recording it verbatim would let anyone create an
-unbounded number of time series. By default `server.address` is therefore always `unknown`.
+unbounded number of time series. By default `server.address` is therefore omitted (it is
+Opt-In in the HTTP semantic conventions).
 Configure it on the builder:
 
 ```rust
@@ -126,7 +128,7 @@ let metrics = HttpMetricsLayerBuilder::new()
     .build();
 
 // Or map the request host (port stripped, taken from the URI authority / HTTP/2 `:authority`,
-// else the `Host` header) onto an allow-list; anything else records `unknown`:
+// else the `Host` header) onto an allow-list; anything else omits `server.address`:
 let allowed: Vec<Arc<str>> = vec![Arc::from("api.example.com"), Arc::from("www.example.com")];
 let metrics = HttpMetricsLayerBuilder::new()
     .with_server_address_fn(move |host| allowed.iter().find(|a| a.eq_ignore_ascii_case(host)).cloned())
