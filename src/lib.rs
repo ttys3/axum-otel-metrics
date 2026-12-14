@@ -331,7 +331,7 @@ type ServerAddressFn = Arc<dyn Fn(&str) -> Option<Arc<str>> + Send + Sync>;
 /// Where the `server.address` label value comes from.
 #[derive(Clone, Default)]
 enum ServerAddressSource {
-    /// Always `"unknown"`: the client-controlled `Host` header is not trusted by default.
+    /// Attribute omitted: the client-controlled `Host` header is not trusted by default.
     #[default]
     Unknown,
     /// A configured server name, the semconv "primary server name of the matched virtual host".
@@ -511,7 +511,8 @@ impl HttpMetricsLayerBuilder {
     /// This is the OTel semconv "primary server name of the matched virtual host" and the
     /// recommended setting for a service that serves a single host name.
     ///
-    /// By default `server.address` is `"unknown"`: the `Host` header is chosen by the client,
+    /// By default `server.address` is omitted (it is Opt-In in the HTTP semantic conventions):
+    /// the `Host` header is chosen by the client,
     /// so recording it verbatim would let any client create an unbounded number of time series.
     pub fn with_server_address(mut self, name: impl Into<String>) -> Self {
         self.server_address = ServerAddressSource::Fixed(Arc::from(name.into()));
@@ -522,7 +523,7 @@ impl HttpMetricsLayerBuilder {
     ///
     /// `f` receives the host without port, taken from the request target authority
     /// (absolute-form, or the HTTP/2 `:authority`) or else the `Host` header; IPv6 literals
-    /// come without brackets. Return the label value to record, or `None` to record `"unknown"`.
+    /// come without brackets. Return the label value to record, or `None` to omit `server.address`.
     ///
     /// The host is client-controlled, so `f` should map it onto a bounded set of values,
     /// for example an allow-list. Returning a clone of a pre-built [`Arc<str>`] avoids a
@@ -678,17 +679,16 @@ impl RequestBodySize {
 impl InFlightRequest {
     /// Takes the `http.route` and `server.address` label values, leaving `None` behind
     /// so a request can never be recorded twice with the interned values.
+    ///
+    /// `server.address` is Opt-In for HTTP server metrics, so it is `None` (attribute omitted)
+    /// unless a source is configured and resolves for this request.
     #[inline]
-    fn take_route_and_host(&mut self) -> (Value, Value) {
+    fn take_route_and_host(&mut self) -> (Value, Option<Value>) {
         let route_val = match self.path.take() {
             Some(p) => Value::from(p),
             None => Value::from(""),
         };
-        let host_val = match self.host.take() {
-            Some(h) => Value::from(h),
-            None => Value::from("unknown"),
-        };
-        (route_val, host_val)
+        (route_val, self.host.take().map(Value::from))
     }
 
     /// Records a request whose inner service returned `Err` before producing a response.
@@ -702,18 +702,22 @@ impl InFlightRequest {
         let latency = self.start.elapsed().as_secs_f64();
         let (route_val, host_val) = self.take_route_and_host();
 
-        // Keys sorted lexicographically, see `BodyMetrics::record`.
-        let labels = [
-            KeyValue::new(ERROR_TYPE, error_type),
-            KeyValue::new(HTTP_REQUEST_METHOD, self.guard.method.as_str()),
-            KeyValue::new(HTTP_ROUTE, route_val),
-            KeyValue::new(SERVER_ADDRESS, host_val),
-            KeyValue::new(URL_SCHEME, self.guard.scheme.as_str()),
-        ];
-
+        let req_body_size = self.req_body_size.get();
         let metric = &self.guard.state.metric;
-        metric.req_body_size.record(self.req_body_size.get(), &labels);
-        metric.req_duration.record(latency, &labels);
+        let record = |labels: &[KeyValue]| {
+            metric.req_body_size.record(req_body_size, labels);
+            metric.req_duration.record(latency, labels);
+        };
+
+        // Keys sorted lexicographically, see `BodyMetrics::record`.
+        let error = KeyValue::new(ERROR_TYPE, error_type);
+        let method = KeyValue::new(HTTP_REQUEST_METHOD, self.guard.method.as_str());
+        let route = KeyValue::new(HTTP_ROUTE, route_val);
+        let scheme = KeyValue::new(URL_SCHEME, self.guard.scheme.as_str());
+        match host_val {
+            Some(host) => record(&[error, method, route, KeyValue::new(SERVER_ADDRESS, host), scheme]),
+            None => record(&[error, method, route, scheme]),
+        }
         // `self.guard` drops here, decrementing `req_active` by -1.
     }
 }
@@ -731,26 +735,31 @@ impl BodyMetrics {
         let latency = req.start.elapsed().as_secs_f64();
         let (route_val, host_val) = req.take_route_and_host();
 
+        let req_body_size = req.req_body_size.get();
+        let res_body_size = self.res_body_size;
+        let metric = &req.guard.state.metric;
+        let record = |labels: &[KeyValue]| {
+            metric.req_body_size.record(req_body_size, labels);
+            metric.res_body_size.record(res_body_size, labels);
+            metric.req_duration.record(latency, labels);
+        };
+
         // Keep keys sorted lexicographically so opentelemetry_sdk's ValueMap
         // stores a single entry per series instead of duplicating unsorted + sorted keys.
-        let labels = [
-            KeyValue::new(HTTP_REQUEST_METHOD, req.guard.method.as_str()),
-            KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(self.status)),
-            KeyValue::new(HTTP_ROUTE, route_val),
+        let method = KeyValue::new(HTTP_REQUEST_METHOD, req.guard.method.as_str());
+        let status = KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(self.status));
+        let route = KeyValue::new(HTTP_ROUTE, route_val);
+        let scheme = KeyValue::new(URL_SCHEME, req.guard.scheme.as_str());
+        match host_val {
             // server.address: Name of the local HTTP server that received the request.
             // Determined by using the first of the following that applies
             //
             // 1. The primary server name of the matched virtual host. MUST only include host identifier.
             // 2. Host identifier of the request target if it's sent in absolute-form.
             // 3. Host identifier of the Host header
-            KeyValue::new(SERVER_ADDRESS, host_val),
-            KeyValue::new(URL_SCHEME, req.guard.scheme.as_str()),
-        ];
-
-        let metric = &req.guard.state.metric;
-        metric.req_body_size.record(req.req_body_size.get(), &labels);
-        metric.res_body_size.record(self.res_body_size, &labels);
-        metric.req_duration.record(latency, &labels);
+            Some(host) => record(&[method, status, route, KeyValue::new(SERVER_ADDRESS, host), scheme]),
+            None => record(&[method, status, route, scheme]),
+        }
     }
 }
 
@@ -1251,7 +1260,7 @@ mod tests {
                                 assert_eq!(get("http.route"), Some(Value::from("/test")));
                                 assert_eq!(get("url.scheme"), Some(Value::from("http")));
                                 assert_eq!(get("http.response.status_code"), Some(Value::I64(200)));
-                                assert!(get("server.address").is_some());
+                                assert_eq!(get("server.address"), None, "server.address is Opt-In and omitted by default");
                             }
                         }
                     }
@@ -2279,7 +2288,7 @@ mod tests {
 
         assert_eq!(
             server_addresses(HttpMetricsLayerBuilder::new(), "api.example.com:8080").await,
-            vec![Value::from("unknown")]
+            Vec::<Value>::new()
         );
         assert_eq!(
             server_addresses(
@@ -2299,7 +2308,7 @@ mod tests {
         );
         assert_eq!(
             server_addresses(mapped(), "evil.example.com").await,
-            vec![Value::from("unknown")]
+            Vec::<Value>::new()
         );
     }
 
@@ -2521,7 +2530,7 @@ mod tests {
         let get_attr = |k: &str| attrs.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
         assert_eq!(get_attr("http.request.method"), Some(Value::from("_OTHER")));
         assert_eq!(get_attr("http.route"), Some(Value::from("")));
-        assert_eq!(get_attr("server.address"), Some(Value::from("unknown")));
+        assert_eq!(get_attr("server.address"), None);
         assert_eq!(get_attr("url.scheme"), Some(Value::from("https")));
         assert_eq!(get_attr("http.response.status_code"), Some(Value::I64(200)));
 

@@ -185,7 +185,7 @@ async fn send_http1_request(reader: &mut BufReader<TcpStream>, raw_request: &[u8
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_tcp_sse_chunked_nested_route_layer_and_keepalive() {
     let (exporter, provider) = create_in_memory_provider();
-    // Allow-list `api.test.local`; any other Host (e.g. `stream.test.local`) records "unknown".
+    // Allow-list `api.test.local`; any other Host (e.g. `stream.test.local`) omits server.address.
     let api_host: Arc<str> = Arc::from("api.test.local");
     let metrics = HttpMetricsLayerBuilder::new()
         .with_skipper(PathSkipper::new(|p| p == "/healthz"))
@@ -341,7 +341,7 @@ a\r\nchunked-up\r\n8\r\n|load-18\r\n0\r\n\r\n";
     assert_eq!(sse_size.1, 1);
     assert_eq!(sse_size.2, sse_body.len() as u64);
     assert!(
-        has_attr(&sse_size.0, "server.address", Value::from("unknown")),
+        !sse_size.0.iter().any(|(k, _)| k == "server.address"),
         "Host outside the allow-list must not become a server.address value"
     );
 
