@@ -2,6 +2,43 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.0] - 2026-12-15
+
+### 🚀 Features
+
+- Add `HttpMetricsLayerBuilder::with_server_address(name)` for a fixed server name and `with_server_address_fn(f)` to map the request host onto an allow-list (115db91)
+- Add per-metric toggles `with_request_duration`, `with_request_body_size`, `with_response_body_size` and `with_active_requests` (all on by default); disabled metrics skip their hot-path work entirely (c8f0cdd)
+- Add the opt-in `bound-instruments` Cargo feature: records through OpenTelemetry bound instruments via a thread-local handle cache, re-bound every 60 s so series that hit the cardinality overflow recover (c8f0cdd, 22e997f)
+
+### 🐛 Bug Fixes
+
+- [**breaking**] Stop trusting the `Host` header for `server.address`: the host is normalized (URI authority / HTTP/2 `:authority` first, port and IPv6 brackets stripped) and only recorded when `with_server_address` or `with_server_address_fn` is configured; by default the attribute is omitted (115db91, 8ec73cd)
+- [**breaking**] Count request body bytes when `Content-Length` is absent (chunked / streamed uploads used to record 0); the inner service now receives `Request<axum::body::Body>`, so `axum::middleware::from_fn` and services typed on `Request<Body>` fit under the layer again (49a3705, 825a244)
+- Record `http.server.request.duration` and request body size with `error.type=_OTHER` when the inner service returns `Err`, instead of dropping the request from the metrics (30ae4a4, b5e6e32)
+- Record response metrics when the response body finishes, so streamed responses (SSE, `Body::from_stream`, compression) report full duration and bytes; `http.server.active_requests` stays balanced on EOF, errors, disconnects and panics (196ef1b)
+- Keep unbracketed IPv6 `Host` values intact when stripping the port (953cd36)
+- Fix the `axum-metrics-demo` example exporting no HTTP metrics after the opentelemetry 0.33 bump (b9c0180)
+
+### ⚡ Performance
+
+- Hash routes with word-at-a-time FxHash, intern up to 256 route templates into a static pool (no `Arc` refcounting per request), parse `Content-Length` directly from ASCII and skip `X-Forwarded-*` lookups when only `Host` / `Content-Length` are present (c8f0cdd)
+- With `bound-instruments`, the per-request cost with all four metrics drops from ~654 ns to ~324 ns in the in-repo benchmark (c8f0cdd, 22e997f)
+
+### 📚 Documentation
+
+- Add a metrics best-practices guide (`docs/metrics-best-practices.md`) and document label, `error.type` and body-size semantics (6c4c820, 99b391d)
+- Document performance tuning and the `bound-instruments` feature (5c48583)
+- Show graceful `SdkMeterProvider` shutdown in the README and demo example (7829c25)
+
+### 🧪 Testing
+
+- Add end-to-end tests over real TCP sockets: SSE and chunked streaming, abrupt client disconnect, and OTLP HTTP export to a mock collector (28b440c)
+
+### Chore
+
+- *(deps)* [**breaking**] Bump the opentelemetry group to 0.33; opentelemetry types are part of the public API, so downstream users must upgrade their otel stack to 0.33 as well (96b08b4)
+- *(deps)* Bump dependencies to the latest compatible versions (`http-body` 1.1, tokio 1.54, axum-test 21.1) (b019d51)
+
 ## [0.14.1] - 2026-07-12
 
 ### 🐛 Bug Fixes
