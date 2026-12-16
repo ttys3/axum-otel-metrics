@@ -2640,8 +2640,12 @@ mod tests {
         let mut full_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"hello world"))))
         }));
+        // Erased into `axum::body::Body`, the response body type of real axum handlers. A bare
+        // `FourChunkBody(u8)` is packed into a padding byte of `ResponseBody`, so moving the
+        // response copies it with misaligned loads that stall on store forwarding; any change to
+        // `BodyMetrics` size then shifts this scenario by ~3% without the middleware changing.
         let mut stream_svc = layer.layer(tower::service_fn(|_req: Request<axum::body::Body>| async {
-            Ok::<_, Infallible>(Response::new(FourChunkBody(4)))
+            Ok::<_, Infallible>(Response::new(axum::body::Body::new(FourChunkBody(4))))
         }));
 
         // Warm up caches and OTel series lookup tables.
